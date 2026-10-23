@@ -42,8 +42,8 @@ const version = versionMatch ? versionMatch[1] : '1.0.1';
 const versionTag = `v${version}`;
 
 try {
-  execSync(`git push ${target} HEAD:main`, { cwd: rootDir, stdio: 'inherit' });
-  execSync(`git push ${target} HEAD:refs/tags/${versionTag}`, { cwd: rootDir, stdio: 'inherit' });
+  execSync(`git push -f ${target} HEAD:main`, { cwd: rootDir, stdio: 'inherit' });
+  execSync(`git push -f ${target} HEAD:refs/tags/${versionTag}`, { cwd: rootDir, stdio: 'inherit' });
   console.log(`✅ GitHub push succeeded for ${target}!`);
 } catch (e) {
   console.error(`❌ GitHub push error:`, e.message);
