@@ -790,6 +790,11 @@ const DataProtectionEngine = {
       return true;
     }
 
+    // 7. Standalone uppercase alphanumeric codes / IDs: e.g. 'CH001', 'VIP1', 'TRC20', 'ORD-2026A', '#A1024'
+    if (/^#?[A-Z]{1,8}[-_.]?\d{1,12}[A-Z0-9\-_.]*$/.test(text)) {
+      return true;
+    }
+
     return false;
   },
 

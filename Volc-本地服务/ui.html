@@ -1700,7 +1700,7 @@
           <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path></svg>
         </button>
       </div>
-      <div class="bottom-brand">VolcBox <span id="plugin-version">v1.1.6</span></div>
+      <div class="bottom-brand">VolcBox <span id="plugin-version">v1.1.7</span></div>
     </footer>
   </div>
 
@@ -6211,7 +6211,72 @@ echo "=========================================="
           return true;
         }
 
+        // 7. Standalone uppercase alphanumeric codes / IDs: e.g. 'CH001', 'VIP1', 'TRC20', 'ORD-2026A', '#A1024'
+        if (/^#?[A-Z]{1,8}[-_.]?\d{1,12}[A-Z0-9\-_.]*$/.test(text)) {
+          return true;
+        }
+
         return false;
+      },
+
+      /**
+       * Restores exact casing of embedded codes, IDs, ALL-CAPS acronyms, CamelCase brands,
+       * and capitalized Latin words from the source text (e.g. "渠道代码：CH001" -> "Channel Code: CH001",
+       * preventing MT or post-processors from turning CH001 -> ch001 or PRO -> pro).
+       */
+      preserveSourceCasing(origRaw, transRaw, targetLang = '') {
+        if (!origRaw || !transRaw || typeof origRaw !== 'string' || typeof transRaw !== 'string') {
+          return transRaw;
+        }
+
+        const cleanOrig = origRaw.replace(/<\/?(?:s|span)\b[^>]*>/gi, '');
+        const hasCjkOrig = /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(cleanOrig);
+        // Check if entire source is ALL-CAPS English prose (e.g. "SUBMIT YOUR FORM") where words were translated/cased intentionally
+        const origLetters = cleanOrig.match(/[A-Za-z]/g) || [];
+        const origIsPureAllCapsSentence = !hasCjkOrig && origLetters.length >= 6 && cleanOrig === cleanOrig.toUpperCase() && /\s/.test(cleanOrig.trim());
+
+        const tokenMap = new Map(); // lower -> exact original token
+        const tokRe = /[A-Za-z0-9]+(?:[-_.][A-Za-z0-9]+)*/g;
+        let m;
+        while ((m = tokRe.exec(cleanOrig)) !== null) {
+          const tok = m[0];
+          if (!/[A-Z]/.test(tok)) continue;
+
+          const hasAlpha = /[A-Za-z]/.test(tok);
+          const hasDigit = /\d/.test(tok);
+          const isCodeWithDigits = hasAlpha && hasDigit; // CH001, VIP1, TRC20, ORD-2026A
+          const isMixedBrand = /[a-z][A-Z]/.test(tok) || /^[A-Z]{2,}[a-z]/.test(tok); // XTrend, WebSocket, iPhone, iOS
+          const isAllCapsToken = tok.length >= 2 && /^[A-Z][A-Z0-9\-_.]*$/.test(tok) && !origIsPureAllCapsSentence; // PRO, KYC, UID, VIP
+          const isCjkEmbeddedCapWord = hasCjkOrig && /^[A-Z][a-z]{1,24}$/.test(tok); // 升级 Pro 版, 绑定 Google
+
+          if (isCodeWithDigits || isMixedBrand || isAllCapsToken || isCjkEmbeddedCapWord) {
+            tokenMap.set(tok.toLowerCase(), tok);
+          }
+        }
+
+        let res = transRaw;
+
+        // Normalize leftover fullwidth CJK colon/comma when target language is non-CJK
+        const langKey = (targetLang || '').toLowerCase().slice(0, 2);
+        if (langKey && !['zh', 'ja', 'ko'].includes(langKey)) {
+          res = res.replace(/：\s*/g, ': ');
+        }
+
+        if (tokenMap.size === 0) return res;
+
+        // Split around HTML tags <s id="..."> so we never alter tag attributes
+        const parts = res.split(/(<\/?(?:s|span)\b[^>]*>|<\/?\d+>)/gi);
+        for (let i = 0; i < parts.length; i++) {
+          if (i % 2 === 1) continue; // tag segment
+          let seg = parts[i];
+          for (const [lowerKey, exactTok] of tokenMap.entries()) {
+            const esc = lowerKey.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const replaceRe = new RegExp(`(?<![A-Za-z0-9])${esc}(?![A-Za-z0-9])`, 'gi');
+            seg = seg.replace(replaceRe, exactTok);
+          }
+          parts[i] = seg;
+        }
+        return parts.join('');
       },
 
       /**
@@ -6385,6 +6450,26 @@ echo "=========================================="
         'ar': 'AR',
         'mfa': 'MFA',
         '2fa': '2FA',
+        '3d': '3D',
+        '4k': '4K',
+        '5g': '5G',
+        'h5': 'H5',
+        'pc': 'PC',
+        'kyc': 'KYC',
+        'uid': 'UID',
+        'uuid': 'UUID',
+        'otc': 'OTC',
+        'roi': 'ROI',
+        'apy': 'APY',
+        'apr': 'APR',
+        'pnl': 'PnL',
+        'trc20': 'TRC20',
+        'erc20': 'ERC20',
+        'bep20': 'BEP20',
+        'usdt': 'USDT',
+        'usdc': 'USDC',
+        'btc': 'BTC',
+        'eth': 'ETH',
         'pos': 'POS',
         'atm': 'ATM',
         'cvv': 'CVV',
@@ -6427,11 +6512,12 @@ echo "=========================================="
         return str.charAt(0).toUpperCase() + str.slice(1);
       },
 
-      formatWordToken(token, isFirstWord = false, isTitle = false, isEnglish = true) {
+      formatWordToken(token, isFirstWord = false, isTitle = false, isEnglish = true, preserveAllCaps = true) {
         if (!token) return '';
         if (/^[{%$#@<]/.test(token) || /[%}>]$/.test(token)) return token;
 
-        const match = token.match(/^([^a-zA-Z\u00C0-\u024F\u0400-\u04FF]*)(.*?)([^a-zA-Z\u00C0-\u024F\u0400-\u04FF]*)$/);
+        // Include 0-9 inside core so alphanumeric codes like CH001, VIP1, TRC20 are NEVER split into core="CH" + suffix="001"!
+        const match = token.match(/^([^a-zA-Z0-9\u00C0-\u024F\u0400-\u04FF]*)(.*?)([^a-zA-Z0-9\u00C0-\u024F\u0400-\u04FF]*)$/);
         if (!match) return token;
 
         const prefix = match[1] || '';
@@ -6442,12 +6528,28 @@ echo "=========================================="
 
         const lower = core.toLowerCase();
 
-        // 1. Check Acronyms
+        // 1. Check Acronyms first (e.g. 2fa -> 2FA, h5 -> H5, ios -> iOS, kyc -> KYC)
         if (this.acronymMap[lower]) {
           return prefix + this.acronymMap[lower] + suffix;
         }
 
-        // 2. English Pronoun "I" and contractions
+        // 2. Alphanumeric codes & metrics (CH001, VIP1, ORD-2026A, 100ms, 24px, v1.2):
+        // Never force CH001 -> ch001/Ch001 or 100ms -> 100Ms!
+        if (/[a-zA-Z]/.test(core) && /\d/.test(core)) {
+          return token;
+        }
+
+        // 3. CamelCase / PascalCase brands (iPhone, WebSocket, PayPal, XTrend, VolcBox)
+        if (/[a-z][A-Z]/.test(core) || /^[A-Z]{2,}[a-z]/.test(core)) {
+          return token;
+        }
+
+        // 4. Intentional ALL-CAPS acronyms/codes (PRO, MAX, USD, CNY, CH, VIP, APP) when line itself wasn't all-caps prose
+        if (preserveAllCaps && core.length >= 2 && core.length <= 8 && /^[A-Z]+$/.test(core)) {
+          return token;
+        }
+
+        // 5. English Pronoun "I" and contractions
         if (isEnglish) {
           if (lower === 'i') return prefix + 'I' + suffix;
           if (lower === "i'm" || lower === "i’m") return prefix + "I'm" + suffix;
@@ -6456,12 +6558,12 @@ echo "=========================================="
           if (lower === "i'd" || lower === "i’d") return prefix + "I'd" + suffix;
         }
 
-        // 3. Proper Nouns
+        // 6. Proper Nouns
         if (this.properNounMap[lower]) {
           return prefix + this.properNounMap[lower] + suffix;
         }
 
-        // 4. In Title / Button Phrase (English Title Case)
+        // 7. In Title / Button Phrase (English Title Case)
         if (isTitle && isEnglish) {
           if (!isFirstWord && this.titleMinorWords.has(lower)) {
             return prefix + lower + suffix;
@@ -6469,29 +6571,59 @@ echo "=========================================="
           return prefix + this.capitalize(lower) + suffix;
         }
 
-        // 5. First word of sentence or single word
+        // 8. First word of sentence / clause after colon or bracket
         if (isFirstWord) {
           return prefix + this.capitalize(lower) + suffix;
         }
 
-        // 6. Non-first word in sentence: keep lowercase
+        // 9. Non-first word in sentence: keep lowercase
         return prefix + lower + suffix;
       },
 
-      formatSentence(sentence, isEnglish) {
-        if (!sentence) return '';
-        const tokens = sentence.split(/(\s+)/);
-        let hasFoundFirstWord = false;
+      // Split text on whitespace AND punctuation boundaries (: ： / ( ) [ ] 【 】 —) while preserving delimiters intact
+      tokenizeWithPunctuation(str) {
+        return str.split(/(\s+|[:：/／|—–()（）\[\]【】「」『』]+)/);
+      },
 
-        return tokens.map(token => {
+      formatSentence(sentence, isEnglish, preserveAllCaps = true) {
+        if (!sentence) return '';
+        const tokens = this.tokenizeWithPunctuation(sentence);
+        let hasFoundFirstWord = false;
+        let inLeadingBracket = false;
+        let seenOutsideBracketWord = false;
+
+        return tokens.map((token, idx) => {
           if (!token || /^\s+$/.test(token)) return token;
+
+          // Track leading tag brackets like "[Notice] System upgrade..." or "【公告】..."
+          if (!seenOutsideBracketWord && /^[(\[（【「『]+$/.test(token)) {
+            inLeadingBracket = true;
+            hasFoundFirstWord = false;
+            return token;
+          }
+          if (inLeadingBracket && /^[)\]）】」』]+$/.test(token)) {
+            inLeadingBracket = false;
+            hasFoundFirstWord = false; // Capitalize the main word right after leading [Tag]!
+            return token;
+          }
+
+          // Reset capitalization after colon or em-dash (e.g. "Warning: Please check", "渠道代码：CH001")
+          if (/[:：—]/.test(token)) {
+            hasFoundFirstWord = false;
+            return token;
+          }
+
+          if (/^[/／|–()（）\[\]【】「」『』]+$/.test(token)) {
+            return token;
+          }
 
           const isFirst = !hasFoundFirstWord;
           if (/[a-zA-Z\u00C0-\u024F\u0400-\u04FF]/.test(token)) {
             hasFoundFirstWord = true;
+            if (!inLeadingBracket) seenOutsideBracketWord = true;
           }
 
-          return this.formatWordToken(token, isFirst, false, isEnglish);
+          return this.formatWordToken(token, isFirst, false, isEnglish, preserveAllCaps);
         }).join('');
       },
 
@@ -6504,9 +6636,12 @@ echo "=========================================="
           if (!trimmed) return line;
 
           const isEnglish = (targetLang || '').toLowerCase().startsWith('en');
+          const alphaChars = trimmed.match(/[a-zA-Z]/g) || [];
+          const lineIsAllCapsProse = alphaChars.length >= 6 && trimmed === trimmed.toUpperCase() && /\s/.test(trimmed);
+          const preserveAllCaps = !lineIsAllCapsProse;
 
           if (!/[a-zA-Z\u00C0-\u024F\u0400-\u04FF]/.test(trimmed)) {
-            return line.replace(/\b([a-zA-Z]{2,5})\b/g, (match) => {
+            return line.replace(/\b([a-zA-Z]{2,6})\b/g, (match) => {
               const lower = match.toLowerCase();
               return this.acronymMap[lower] || this.properNounMap[lower] || match;
             });
@@ -6515,9 +6650,13 @@ echo "=========================================="
           const words = trimmed.split(/\s+/).filter(Boolean);
           const wordCount = words.length;
 
-          // 1. Single Word
+          // 1. Single Whitespace-Separated Token (still split on internal ':', '/', '()' e.g. "Login/Register", "Code:CH001")
           if (wordCount === 1) {
-            const formatted = this.formatWordToken(trimmed, true, true, isEnglish);
+            const subTokens = this.tokenizeWithPunctuation(trimmed);
+            const formatted = subTokens.map(tok => {
+              if (!tok || /^[\s:：/／|—–()（）\[\]【】「」『』]+$/.test(tok)) return tok;
+              return this.formatWordToken(tok, true, true, isEnglish, preserveAllCaps);
+            }).join('');
             return line.replace(trimmed, formatted);
           }
 
@@ -6527,30 +6666,34 @@ echo "=========================================="
           const isSentence = hasSentenceBreak || (endsWithSentencePunct && wordCount > 3) || wordCount > 6;
 
           if (!isSentence) {
+            const tokens = this.tokenizeWithPunctuation(trimmed);
             if (isEnglish) {
-              const tokens = trimmed.split(/(\s+)/);
-              const meaningfulWords = tokens.filter(t => t && !/^\s+$/.test(t));
-              const lastMeaningfulIndex = meaningfulWords.length - 1;
+              const wordIndices = [];
+              tokens.forEach((t, i) => {
+                if (t && /[a-zA-Z0-9\u00C0-\u024F\u0400-\u04FF]/.test(t)) wordIndices.push(i);
+              });
+              const firstWordTokenIdx = wordIndices[0] ?? -1;
+              const lastWordTokenIdx = wordIndices[wordIndices.length - 1] ?? -1;
+              let forceCapNext = true;
 
-              let wordIdx = 0;
-              const formatted = tokens.map(token => {
+              const formatted = tokens.map((token, idx) => {
                 if (!token || /^\s+$/.test(token)) return token;
-                const isFirst = (wordIdx === 0);
-                const isLast = (wordIdx === lastMeaningfulIndex);
-                wordIdx++;
-                return this.formatWordToken(token, isFirst || isLast, true, isEnglish);
+                if (/^[:：/／|—–(\[（【「『]+$/.test(token)) {
+                  forceCapNext = true;
+                  return token;
+                }
+                if (/^[)\]）】」』]+$/.test(token)) {
+                  return token;
+                }
+                const isMajorBoundary = forceCapNext || idx === firstWordTokenIdx || idx === lastWordTokenIdx;
+                if (/[a-zA-Z0-9\u00C0-\u024F\u0400-\u04FF]/.test(token)) {
+                  forceCapNext = false;
+                }
+                return this.formatWordToken(token, isMajorBoundary, true, isEnglish, preserveAllCaps);
               }).join('');
               return line.replace(trimmed, formatted);
             } else {
-              const tokens = trimmed.split(/(\s+)/);
-              let hasFoundFirst = false;
-              const formatted = tokens.map(token => {
-                if (!token || /^\s+$/.test(token)) return token;
-                const isFirst = !hasFoundFirst;
-                if (/[a-zA-Z\u00C0-\u024F\u0400-\u04FF]/.test(token)) hasFoundFirst = true;
-                return this.formatWordToken(token, isFirst, false, isEnglish);
-              }).join('');
-              return line.replace(trimmed, formatted);
+              return line.replace(trimmed, this.formatSentence(trimmed, isEnglish, preserveAllCaps));
             }
           }
 
@@ -6558,7 +6701,7 @@ echo "=========================================="
           const sentenceRegex = /([^.!?。！？]+(?:[.!?。！？]+|$))/g;
           const sentenceMatches = trimmed.match(sentenceRegex) || [trimmed];
 
-          const formattedSentences = sentenceMatches.map(s => this.formatSentence(s, isEnglish)).join('');
+          const formattedSentences = sentenceMatches.map(s => this.formatSentence(s, isEnglish, preserveAllCaps)).join('');
           return line.replace(trimmed, formattedSentences);
         }).join('\n');
       },
@@ -7496,10 +7639,18 @@ echo "=========================================="
             }
           }
 
-          // 3. Initial universal cleanup: Outer brackets & trailing punctuation for short UI texts (<= 40 chars)
+          const origTrimmed = typeof origText === 'string' ? origText.trim() : '';
+          const origHadOuterBrackets = /^[(（\[【].*[)）\]】]$/.test(origTrimmed);
+          const origHadIntentionalTrailingPunct = /[:：?？!！…]$|\.{2,}$/.test(origTrimmed);
+
+          // 3. Initial universal cleanup: only strip outer brackets / trailing periods if NOT intentionally present in source
           if (!hasTags && result.length <= 40) {
-            result = result.replace(/^[(（\[【](.*?)[)）\]】]$/, '$1').trim();
-            result = result.replace(/[.。!！?？;；,:，：…]+$/, '').trim();
+            if (!origHadOuterBrackets) {
+              result = result.replace(/^[(（\[【](.*?)[)）\]】]$/, '$1').trim();
+            }
+            if (!origHadIntentionalTrailingPunct) {
+              result = result.replace(/[.。;；,，]+$/, '').trim();
+            }
           }
 
           // 4. Apply language-specific fluff & compaction patterns (only on non-tagged text to prevent tag corruption)
@@ -7530,14 +7681,18 @@ echo "=========================================="
             if (hasTags) {
               result = result.replace(/(^|\s*<[^>]+>\s*)([\p{L}])/u, (m, p1, p2) => p1 + p2.toUpperCase());
             } else {
-              result = result.charAt(0).toUpperCase() + result.slice(1);
+              result = result.replace(/^([\s(\[（【「『]*[\p{L}])/u, (m) => m.toUpperCase());
             }
           }
 
-          // 7. Final trailing punctuation & bracket strip for short UI texts
+          // 7. Final trailing punctuation & bracket strip for short UI texts (respecting source brackets & trailing ':' '?' '!' '…')
           if (!hasTags && result.length <= 40) {
-            result = result.replace(/^[(（\[【](.*?)[)）\]】]$/, '$1').trim();
-            result = result.replace(/[.。!！?？;；,:，：…]+$/, '').trim();
+            if (!origHadOuterBrackets) {
+              result = result.replace(/^[(（\[【](.*?)[)）\]】]$/, '$1').trim();
+            }
+            if (!origHadIntentionalTrailingPunct) {
+              result = result.replace(/[.。;；,，]+$/, '').trim();
+            }
           }
 
           // 8. Collapse multiple spaces
@@ -7750,7 +7905,8 @@ Strict formatting and tag integrity rules:
 3. Capitalization rules:
    - Buttons, navigation items, page titles, table headers: Title Case (e.g. "Submit Form", "Settings", "Account Details").
    - Descriptions, alerts, helper notes: Sentence case (capitalize first letter only, preserve acronyms).
-   - Acronyms (ID, API, URL, AI, VIP, FAQ, BTC): Always standard UPPERCASE.
+   - Acronyms (ID, API, URL, AI, VIP, FAQ, BTC, KYC, UID, USDT): Always standard UPPERCASE.
+   - Preserve exact uppercase/mixed-case spelling of all embedded codes, IDs, channel/order numbers, and brand tokens from source text (e.g. CH001, VIP1, TRC20, PRO, XTrend — NEVER lowercase CH001 to ch001).
 4. Output format: Exactly one translated line per item with its number prefix "[0] ...", "[1] ...". Do not output markdown codeblocks, explanations, or notes.`
                   },
                   { role: 'user', content: prompt }
@@ -7853,9 +8009,11 @@ Strict formatting and tag integrity rules:
           if (simplifyText !== false) {
             result = TextSimplificationEngine.simplify(trimmed, result, targetLang);
           }
+          result = DataProtectionEngine.preserveSourceCasing(trimmed, result, targetLang);
           if (state.smartCasing !== false) {
             result = SmartCasingEngine.format(result, targetLang);
           }
+          result = DataProtectionEngine.preserveSourceCasing(trimmed, result, targetLang);
           if (state.protectText !== false) {
             result = DataProtectionEngine.preserveWhitespace(trimmed, result);
           }
@@ -8115,8 +8273,14 @@ Strict formatting and tag integrity rules:
             if (simplifyText !== false && trans) {
               trans = TextSimplificationEngine.simplify(origTrimmed, trans, targetLanguage);
             }
+            if (trans) {
+              trans = DataProtectionEngine.preserveSourceCasing(n.text, trans, targetLanguage);
+            }
             if (state.smartCasing !== false && trans) {
               trans = SmartCasingEngine.format(trans, targetLanguage);
+            }
+            if (trans) {
+              trans = DataProtectionEngine.preserveSourceCasing(n.text, trans, targetLanguage);
             }
             if (state.protectText !== false && trans) {
               trans = DataProtectionEngine.preserveWhitespace(n.text, trans);
@@ -8187,8 +8351,14 @@ Strict formatting and tag integrity rules:
               if (simplifyText !== false && trans) {
                 trans = TextSimplificationEngine.simplify(origTrimmed, trans, batch.targetLanguage);
               }
+              if (trans) {
+                trans = DataProtectionEngine.preserveSourceCasing(n.text, trans, batch.targetLanguage);
+              }
               if (state.smartCasing !== false && trans) {
                 trans = SmartCasingEngine.format(trans, batch.targetLanguage);
+              }
+              if (trans) {
+                trans = DataProtectionEngine.preserveSourceCasing(n.text, trans, batch.targetLanguage);
               }
               if (state.protectText !== false && trans) {
                 trans = DataProtectionEngine.preserveWhitespace(n.text, trans);
