@@ -328,16 +328,23 @@ const MockupViews = {
 
       <div class="mockup-setting-group">
         <div class="mockup-setting-row">
+          <span style="font-size: 11.5px; font-weight: 500;">图层理序与重命名</span>
+          <div style="display: flex; gap: 4px;">
+            <button class="mockup-btn-secondary" style="height: 24px; padding: 0 7px; font-size: 10px;">正序</button>
+            <button class="mockup-btn-primary" style="height: 24px; padding: 0 9px; font-size: 10.5px;">命名</button>
+          </div>
+        </div>
+        <div class="mockup-setting-row">
+          <span style="font-size: 11.5px; font-weight: 500;">智能标注切图</span>
+          <button class="mockup-btn-primary" style="height: 24px; padding: 0 10px; font-size: 10.5px;">标注</button>
+        </div>
+        <div class="mockup-setting-row">
           <span style="font-size: 11.5px; font-weight: 500;">画布生成拼图（带标题）</span>
           <button class="mockup-btn-primary" style="height: 24px; padding: 0 10px; font-size: 10.5px;">生成</button>
         </div>
         <div class="mockup-setting-row">
           <span style="font-size: 11.5px; font-weight: 500;">批量导出所选画板</span>
           <button class="mockup-btn-primary" style="height: 24px; padding: 0 10px; font-size: 10.5px;">复制</button>
-        </div>
-        <div class="mockup-setting-row">
-          <span style="font-size: 11.5px; font-weight: 500;">文本固定行高转auto</span>
-          <button class="mockup-btn-primary" style="height: 24px; padding: 0 10px; font-size: 10.5px;">执行</button>
         </div>
         <div class="mockup-setting-row">
           <span style="font-size: 11.5px; font-weight: 500;">裁切PNG透明边缘</span>

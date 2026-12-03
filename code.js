@@ -22,17 +22,20 @@ const CONFIG = {
 
 const DEFAULT_SETTINGS = {
   version: 1,
-  theme: 'auto',
   enabledModules: ['translate', 'fill', 'compress', 'color', 'import', 'tools'],
   moduleOrder: ['translate', 'fill', 'compress', 'color', 'import', 'tools'],
   docSyncEnabled: false,
   activeProviderId: 'free-fast',
+  selectedLlmChannel: 'free-fast',
+  activeTranslationEngine: 'free-fast',
+  activeAiToolEngine: '',
   customLlm: {
     preset: 'deepseek',
     baseUrl: 'https://api.deepseek.com',
     apiKey: '',
     model: 'deepseek-chat',
-    testResult: ''
+    testResult: '',
+    providers: {}
   },
   providerCredentials: {
     deepseek: { model: 'deepseek-chat', apiKey: '', status: 'unconfigured' },
@@ -93,7 +96,7 @@ const DEFAULT_SETTINGS = {
     tinifyKeys: [],
     exportScale: 2,
     exportFormat: 'PNG',
-    zipName: 'VolcBox_Images',
+    zipName: '',
     engine: 'cloud',
   },
   clipboard: {
@@ -468,11 +471,23 @@ const NativeRichTextEngine = {
       if (s.textCase && s.textCase !== figma.mixed) {
         try { node.setRangeTextCase(start, end, s.textCase); } catch (e) {}
       }
-      if (s.textStyleId && typeof node.setRangeTextStyleId === 'function') {
-        try { node.setRangeTextStyleId(start, end, s.textStyleId); } catch (e) {}
+      if (s.textStyleId) {
+        try {
+          if (typeof node.setRangeTextStyleIdAsync === 'function') {
+            await node.setRangeTextStyleIdAsync(start, end, s.textStyleId);
+          } else if (typeof node.setRangeTextStyleId === 'function') {
+            node.setRangeTextStyleId(start, end, s.textStyleId);
+          }
+        } catch (e) {}
       }
-      if (s.fillStyleId && typeof node.setRangeFillStyleId === 'function') {
-        try { node.setRangeFillStyleId(start, end, s.fillStyleId); } catch (e) {}
+      if (s.fillStyleId) {
+        try {
+          if (typeof node.setRangeFillStyleIdAsync === 'function') {
+            await node.setRangeFillStyleIdAsync(start, end, s.fillStyleId);
+          } else if (typeof node.setRangeFillStyleId === 'function') {
+            node.setRangeFillStyleId(start, end, s.fillStyleId);
+          }
+        } catch (e) {}
       }
     }
   }
@@ -496,8 +511,11 @@ const SelectionEngine = {
     const colorFrequency = new Map();
 
     function walk(node) {
+      if (!node || node.visible === false) return;
       if (node.type === 'TEXT') {
-        textNodeCount++;
+        if (!node.locked) {
+          textNodeCount++;
+        }
         // Self-healing: Purge any contaminated / cloned pluginData
         try {
           const tMem = node.getPluginData('volc_translate_original_mem');
@@ -595,6 +613,10 @@ const SelectionEngine = {
       detectedSourceLanguage: 'auto',
       detectedSourceLanguageName: '自动检测',
       detectedScenario,
+      selectionEpoch: currentColorVersion,
+      hasTranslateUndo: NodeHistoryManager.hasUndo('translate'),
+      hasFillUndo: NodeHistoryManager.hasUndo('fill'),
+      hasSchemeUndo: (typeof schemeUndoStack !== 'undefined' && schemeUndoStack.length > 0),
       nodeIds: selection.map((n) => n.id),
     };
   },
@@ -689,6 +711,7 @@ const SelectionEngine = {
     const list = nodes || figma.currentPage.selection;
     const textNodes = [];
     function walk(node) {
+      if (!node || node.visible === false || node.locked === true) return;
       if (node.type === 'TEXT') {
         // Filter out pure whitespace / empty text if requested
         if (!filterEmpty || (node.characters && node.characters.trim().length > 0)) {
@@ -748,14 +771,13 @@ const DataProtectionEngine = {
       return true;
     }
 
-    // 4. Financial Tickers / Forex pairs / Stock codes:
-    const commonUIWords = new Set(['ALL', 'NEW', 'ADD', 'EDIT', 'HOME', 'VIEW', 'SAVE', 'MORE', 'NEXT', 'BACK', 'DONE', 'USER', 'MENU', 'HELP', 'SEND', 'INFO', 'CART', 'ITEM', 'TAG', 'TAB', 'PAGE', 'TOP', 'LIST', 'CODE', 'DATA', 'FILE', 'TYPE', 'DATE', 'NAME', 'POST', 'TEXT', 'ICON', 'OK']);
+    // 4. Financial Tickers / Forex pairs / Crypto pairs (strictly avoid blocking normal English UI words like LOGIN, SUBMIT, CANCEL)
     const upper = text.toUpperCase();
     if (this.COMMON_TICKERS.has(upper)) {
       return true;
     }
-    if (/^[A-Z]{3,7}$/.test(text) && !commonUIWords.has(upper)) {
-      if (text === upper) return true;
+    if (/^[A-Z]{2,6}\/[A-Z]{2,6}$/.test(text) || /^[A-Z]{3,6}(?:USDT|USDC|BUSD)$/.test(text)) {
+      return true;
     }
 
     // 5. Stock codes: e.g. '600519.SH', '00700.HK', 'NASDAQ:NVDA'
@@ -893,6 +915,32 @@ const NodeHistoryManager = {
   // Global transaction log: [{ txId, type: 'translate'|'fill', nodeIds: [...] }]
   transactionStack: [],
 
+  hasUndo(type = 'translate') {
+    return this.transactionStack.some(tx => tx.type === type);
+  },
+
+  recordLayerNamesBeforeChange(nodeList, type = 'fill') {
+    const txId = 'tx_' + Date.now() + '_' + Math.random().toString(36).substr(2, 5);
+    const affectedNodeIds = [];
+    for (const node of nodeList) {
+      if (!node || node.removed) continue;
+      const history = this.historyMap.get(node.id) || [];
+      history.push({
+        txId,
+        kind: 'name',
+        layerName: node.name,
+        timestamp: Date.now()
+      });
+      if (history.length > 20) history.shift();
+      this.historyMap.set(node.id, history);
+      affectedNodeIds.push(node.id);
+    }
+    if (affectedNodeIds.length > 0) {
+      this.transactionStack.push({ txId, type, nodeIds: affectedNodeIds });
+      if (this.transactionStack.length > 30) this.transactionStack.shift();
+    }
+  },
+
   recordBeforeChange(nodeList, type = 'translate') {
     const txId = 'tx_' + Date.now() + '_' + Math.random().toString(36).substr(2, 5);
     const affectedNodeIds = [];
@@ -967,7 +1015,7 @@ const NodeHistoryManager = {
             this.transactionStack.splice(i, 1);
             for (const id of tx.nodeIds) {
               const node = await figma.getNodeByIdAsync(id);
-              if (node && node.type === 'TEXT') {
+              if (node && !node.removed) {
                 const history = this.historyMap.get(node.id);
                 if (history && history.length > 0) {
                   const prevState = history.pop();
@@ -988,6 +1036,11 @@ const NodeHistoryManager = {
     let count = 0;
     for (const { node, state } of nodesToRestore) {
       try {
+        if (state.kind === 'name' && state.layerName !== undefined) {
+          node.name = state.layerName;
+          count++;
+          continue;
+        }
         if (state.taggedText && state.styles) {
           await RichTextHelper.apply(node, state.taggedText, state.styles);
         } else if (state.text !== undefined) {
@@ -1152,12 +1205,18 @@ const CloudSyncEngine = {
       version: 1,
       updatedAt: new Date().toISOString(),
       settings: {
+        theme: settings.theme || 'light',
+        activeProviderId: settings.activeProviderId || 'free-fast',
+        selectedLlmChannel: settings.selectedLlmChannel || 'free-fast',
+        activeTranslationEngine: settings.activeTranslationEngine || 'free-fast',
+        activeAiToolEngine: settings.activeAiToolEngine || '',
         enabledModules: settings.enabledModules || ['translate', 'fill', 'compress', 'color', 'import', 'tools'],
         moduleOrder: settings.moduleOrder || ['translate', 'fill', 'compress', 'color', 'import', 'tools'],
         customLlm: settings.customLlm,
         providerCredentials: settings.providerCredentials,
         translation: settings.translation,
         fill: settings.fill,
+        fillPresets: settings.fillPresets || settings.fill?.presets,
         compression: settings.compression,
         clipboard: settings.clipboard,
       }
@@ -1836,13 +1895,9 @@ function revertActiveColorPreview() {
     cachedColorNodes = null;
     return;
   }
-  for (const [nodeId, original] of OriginalColorState.entries()) {
+  for (const [, original] of OriginalColorState.entries()) {
     try {
-      let node = null;
-      try { node = figma.getNodeById(nodeId); } catch (e) {}
-      if (!node) {
-        try { node = figma.currentPage.findOne(n => n.id === nodeId); } catch (e) {}
-      }
+      const node = original.node;
       if (node && !node.removed) {
         if ('fills' in node && Array.isArray(original.fills)) {
           node.fills = original.fills;
@@ -1859,6 +1914,15 @@ function revertActiveColorPreview() {
 
 figma.on('selectionchange', () => {
   currentColorVersion++;
+  revertActiveColorPreview();
+});
+
+figma.on('currentpagechange', () => {
+  currentColorVersion++;
+  revertActiveColorPreview();
+});
+
+figma.on('close', () => {
   revertActiveColorPreview();
 });
 
@@ -2344,8 +2408,727 @@ const SmartMockEngine = {
   }
 };
 
-let lastSchemeCreatedNodes = [];
-let lastSchemeOriginalTargets = [];
+// =====================================================================
+// AutoMarkExportEngine - 三层混合精准切图标注与多层容器识别引擎
+// =====================================================================
+const AutoMarkExportEngine = {
+  // 单行干净导出标记（告别 1x/2x/3x 三行冗余，开发在 Figma/DevMode 可按需自选倍率）
+  SVG_EXPORT_SETTINGS: [
+    { format: 'SVG' }
+  ],
+
+  PNG_EXPORT_SETTINGS: [
+    { format: 'PNG', constraint: { type: 'SCALE', value: 1 } }
+  ],
+
+  // 系统级组件黑名单（状态栏、信号电池、底部 Home 指示条等绝不切图）
+  isBlacklistedSystemNode(node) {
+    if (!node) return true;
+    const name = (node.name || '').trim().toLowerCase();
+    if (/status\s*bar|statusbar|状态栏|系统栏|导航条背景|home\s*indicator|home\s*bar|gesture\s*bar|底部指示条|底部横条|safe\s*area|^battery$|^wifi$|^cellular$|mobile\s*signal/i.test(name)) {
+      return true;
+    }
+    const w = node.width;
+    const h = node.height;
+    if (typeof w === 'number' && typeof h === 'number') {
+      // iOS / Android 底部 Home Indicator 小横条特征 (约 134x5)
+      if (w >= 95 && w <= 180 && h >= 3 && h <= 6 && !this.hasTextDescendant(node)) {
+        return true;
+      }
+      // 顶部系统状态栏特征（位于画板顶部 y <= 12，高度 <= 56，且包含 9:41 / 9:30 等时间文本）
+      if ((node.type === 'FRAME' || node.type === 'GROUP' || node.type === 'INSTANCE' || node.type === 'COMPONENT') &&
+          w >= 280 && h >= 18 && h <= 56 && typeof node.y === 'number' && node.y <= 12) {
+        if (this.hasStatusBarClockText(node)) return true;
+      }
+    }
+    return false;
+  },
+
+  hasStatusBarClockText(node) {
+    if (!node) return false;
+    if (node.type === 'TEXT' && typeof node.characters === 'string') {
+      const t = node.characters.trim();
+      if (/^(?:0?[9]|1[0-2]):[0-5]\d$/.test(t)) return true;
+    }
+    if ('children' in node && Array.isArray(node.children)) {
+      for (const c of node.children) {
+        if (this.hasStatusBarClockText(c)) return true;
+      }
+    }
+    return false;
+  },
+
+  isExplicitExportName(name) {
+    if (!name) return false;
+    return /\.export$|\.导出$|\.切图$|^[-_]export[-_]/i.test(name.trim());
+  },
+
+  isIconKeywordName(name) {
+    if (!name) return false;
+    return /(?:^|[\/_\-\s])(icon|icons|ic|ico|svg)(?:[\/_\-\s\d]|$)|arrow|chevron|close|search|bell|wallet|avatar_icon|tab_icon/i.test(name.trim());
+  },
+
+  // 1. 判断是否包含任何文本节点（文本绝对阻断，防止误切按钮/卡片/标签）
+  hasTextDescendant(node) {
+    if (!node || node.visible === false) return false;
+    if (node.type === 'TEXT') return true;
+    if ('children' in node && Array.isArray(node.children)) {
+      for (const child of node.children) {
+        if (this.hasTextDescendant(child)) return true;
+      }
+    }
+    return false;
+  },
+
+  // 2. 判断自身是否具有位图图片填充
+  hasImageFill(node) {
+    if (!node || !('fills' in node) || node.fills === figma.mixed || !Array.isArray(node.fills)) return false;
+    return node.fills.some(p => p && p.type === 'IMAGE' && p.visible !== false);
+  },
+
+  // 3. 判断子级中是否包含图片填充
+  hasImageDescendant(node) {
+    if (!node || node.visible === false) return false;
+    if (this.hasImageFill(node)) return true;
+    if ('children' in node && Array.isArray(node.children)) {
+      for (const child of node.children) {
+        if (this.hasImageDescendant(child)) return true;
+      }
+    }
+    return false;
+  },
+
+  // 4. 判断是否是基础矢量图形节点（排除 LINE 直分割线）
+  isVectorLeaf(node) {
+    if (!node) return false;
+    return (
+      node.type === 'VECTOR' ||
+      node.type === 'BOOLEAN_OPERATION' ||
+      node.type === 'STAR' ||
+      node.type === 'POLYGON'
+    );
+  },
+
+  // 5. 判断是否包含矢量图形内容
+  hasVectorDescendant(node) {
+    if (!node || node.visible === false) return false;
+    if (this.isVectorLeaf(node)) return true;
+    if ('children' in node && Array.isArray(node.children)) {
+      for (const child of node.children) {
+        if (this.hasVectorDescendant(child)) return true;
+      }
+    }
+    return false;
+  },
+
+  // 6. 检查节点是否具有圆角（安全兼容 figma.mixed Symbol）
+  hasCornerRadius(node) {
+    if (!node || !('cornerRadius' in node)) return false;
+    if (node.cornerRadius === figma.mixed) return true;
+    return typeof node.cornerRadius === 'number' && node.cornerRadius > 0;
+  },
+
+  // 7. 检查节点自身是否具备独立视觉样式（背景色、描边、阴影或圆角）
+  hasVisualStyling(node) {
+    if (!node) return false;
+    const hasFill = ('fills' in node && node.fills !== figma.mixed && Array.isArray(node.fills) && node.fills.some(p => p && p.visible !== false && p.opacity !== 0));
+    const hasStroke = ('strokes' in node && node.strokes !== figma.mixed && Array.isArray(node.strokes) && node.strokes.some(p => p && p.visible !== false && p.opacity !== 0));
+    const hasEffect = ('effects' in node && Array.isArray(node.effects) && node.effects.some(e => e && e.visible !== false));
+    return hasFill || hasStroke || hasEffect;
+  },
+
+  // 8. 判断容器是否符合 Icon 候选标准（剔除 <12px 圆点角标与非方正条块）
+  isIconContainerCandidate(node) {
+    if (!node || this.isBlacklistedSystemNode(node)) return false;
+    if (node.type !== 'FRAME' && node.type !== 'GROUP' && node.type !== 'COMPONENT' && node.type !== 'INSTANCE') {
+      return false;
+    }
+    if (node.type === 'SECTION') return false;
+
+    const w = node.width;
+    const h = node.height;
+    if (typeof w !== 'number' || typeof h !== 'number' || h === 0) return false;
+
+    // 尺寸门限：剔除 <12px 的状态圆点/红点/小三角，上限 72px（覆盖常规图标与金刚区徽章）
+    if (w < 12 || w > 72 || h < 12 || h > 72) {
+      return false;
+    }
+
+    // 严格方正比门限（0.75 ~ 1.33），防止长条标签或行情折线误判
+    const ratio = w / h;
+    if (ratio < 0.75 || ratio > 1.33) {
+      return false;
+    }
+
+    // 严禁包含文本
+    if (this.hasTextDescendant(node)) {
+      return false;
+    }
+
+    // 严禁包含图片填充（图片走图片管道）
+    if (this.hasImageFill(node) || this.hasImageDescendant(node)) {
+      return false;
+    }
+
+    // 必须包含矢量图形内容
+    if (!this.hasVectorDescendant(node)) {
+      return false;
+    }
+
+    return true;
+  },
+
+  // 9. 三维互锁判定最外层有效 Icon 容器
+  isIconContainer(node) {
+    if (!this.isIconContainerCandidate(node)) return false;
+
+    const hasVisual = this.hasVisualStyling(node);
+    const name = node.name || '';
+    const isIconName = this.isIconKeywordName(name) || this.isExplicitExportName(name);
+    const isStandardGrid = [14, 16, 18, 20, 22, 24, 28, 32, 36, 40, 44, 48, 56, 64].some(
+      sz => Math.abs(node.width - sz) <= 1.5 && Math.abs(node.height - sz) <= 1.5
+    );
+    const isComponent = (node.type === 'COMPONENT' || node.type === 'INSTANCE');
+
+    // 若外层仅为无底色无描边的透明布局占位（如 44x44 点击槽包裹 24x24 真实图标），放行下钻到内部图标容器
+    if (!hasVisual && !isIconName && !isComponent && 'children' in node && Array.isArray(node.children) && node.children.length === 1 && this.isIconContainerCandidate(node.children[0])) {
+      return false;
+    }
+
+    return isIconName || isComponent || isStandardGrid || hasVisual;
+  },
+
+  // 独立矢量叶子严格校验（过滤 <12px 圆点、分割线、行情走势折线等非图标矢量）
+  isStandaloneIconLeaf(node) {
+    if (!this.isVectorLeaf(node) || this.isBlacklistedSystemNode(node)) return false;
+    const w = node.width;
+    const h = node.height;
+    if (typeof w !== 'number' || typeof h !== 'number' || h === 0) return false;
+    if (this.isExplicitExportName(node.name) || this.isIconKeywordName(node.name)) {
+      return w >= 8 && h >= 8 && w <= 96 && h <= 96;
+    }
+    if (w < 12 || w > 48 || h < 12 || h > 48) return false;
+    const ratio = w / h;
+    return ratio >= 0.75 && ratio <= 1.33;
+  },
+
+  applyExportMarkSafely(node, settings) {
+    try {
+      if (node.getPluginData('volc_auto_export') !== '1') {
+        const prev = Array.isArray(node.exportSettings) ? node.exportSettings : [];
+        node.setPluginData('volc_prev_export_backup', JSON.stringify(prev));
+        node.setPluginData('volc_auto_export', '1');
+      }
+      node.exportSettings = settings;
+      return true;
+    } catch (e) {
+      return false;
+    }
+  },
+
+  // 10. 执行全选区扫描与切图标注
+  processSelection(selection) {
+    const stats = {
+      iconCount: 0,
+      imageCount: 0,
+      totalMarked: 0,
+      markedNodeIds: []
+    };
+
+    if (!selection || selection.length === 0) return stats;
+
+    const walk = (node) => {
+      if (!node || node.visible === false) return;
+      if (this.isBlacklistedSystemNode(node)) return; // 整棵状态栏/Home条子树直接跳过
+
+      try {
+        const w = typeof node.width === 'number' ? node.width : 0;
+        const h = typeof node.height === 'number' ? node.height : 0;
+
+        // 跳过极细分割线（宽或高 <= 2px）
+        if ((w > 0 && w <= 2) || (h > 0 && h <= 2)) return;
+
+        // 仅将尺寸 > 120px 的页面/大容器视作画板根容器（单独选中的 24x24 / 40x40 顶层图标容器正常识别不拆碎）
+        const isLargeRootContainer = (
+          (node.type === 'FRAME' || node.type === 'SECTION' || node.type === 'COMPONENT_SET') &&
+          (w > 120 || h > 120) &&
+          !this.hasImageFill(node) &&
+          !this.isExplicitExportName(node.name)
+        );
+
+        if (!isLargeRootContainer) {
+          // 0. 显式命名标记 (.export / .切图) 100% 优先命中
+          if (this.isExplicitExportName(node.name)) {
+            const usePng = this.hasImageFill(node) || this.hasImageDescendant(node);
+            if (this.applyExportMarkSafely(node, usePng ? this.PNG_EXPORT_SETTINGS : this.SVG_EXPORT_SETTINGS)) {
+              if (usePng) stats.imageCount++;
+              else stats.iconCount++;
+              stats.totalMarked++;
+              stats.markedNodeIds.push(node.id);
+            }
+            return;
+          }
+
+          // A. 识别位图图片（自身带有 IMAGE 填充）
+          if (this.hasImageFill(node)) {
+            if (this.applyExportMarkSafely(node, this.PNG_EXPORT_SETTINGS)) {
+              stats.imageCount++;
+              stats.totalMarked++;
+              stats.markedNodeIds.push(node.id);
+            }
+            return;
+          }
+
+          // A2. 识别头像/插画裁剪容器（带裁剪或圆角且内部包裹位图、不含文本）
+          if ((('clipsContent' in node && node.clipsContent) || this.hasCornerRadius(node)) &&
+              w >= 16 && h >= 16 && w <= 320 && h <= 320 &&
+              this.hasImageDescendant(node) && !this.hasTextDescendant(node)) {
+            if (this.applyExportMarkSafely(node, this.PNG_EXPORT_SETTINGS)) {
+              stats.imageCount++;
+              stats.totalMarked++;
+              stats.markedNodeIds.push(node.id);
+            }
+            return;
+          }
+
+          // B. 识别 Icon 最外层容器（含多层底色、圆角、热区 Frame / 组件实例）
+          if (this.isIconContainer(node)) {
+            if (this.applyExportMarkSafely(node, this.SVG_EXPORT_SETTINGS)) {
+              stats.iconCount++;
+              stats.totalMarked++;
+              stats.markedNodeIds.push(node.id);
+            }
+            return; // 剪枝！内部子矢量与中间层绝不重复打标
+          }
+
+          // C. 识别独立合规矢量图标叶子
+          if (this.isStandaloneIconLeaf(node)) {
+            if (this.applyExportMarkSafely(node, this.SVG_EXPORT_SETTINGS)) {
+              stats.iconCount++;
+              stats.totalMarked++;
+              stats.markedNodeIds.push(node.id);
+            }
+            return;
+          }
+        }
+
+        // 继续遍历子节点
+        if ('children' in node && Array.isArray(node.children)) {
+          for (const child of node.children) {
+            walk(child);
+          }
+        }
+      } catch (err) {
+        console.warn('[AutoMarkExport Engine Walk Warning]', err);
+      }
+    };
+
+    for (const node of selection) {
+      walk(node);
+    }
+
+    return stats;
+  },
+
+  // 11. 安全清除选区内切图导出标记（优先无损恢复设计师原有手动设置）
+  clearSelectionExportMarks(selection) {
+    let clearedCount = 0;
+    if (!selection || selection.length === 0) return { clearedCount };
+
+    let hasPluginMarked = false;
+    const checkMarked = (n) => {
+      if (!n) return;
+      try {
+        if (n.getPluginData('volc_auto_export') === '1') {
+          hasPluginMarked = true;
+          return;
+        }
+      } catch (e) {}
+      if (!hasPluginMarked && 'children' in n && Array.isArray(n.children)) {
+        for (const c of n.children) checkMarked(c);
+      }
+    };
+    for (const n of selection) checkMarked(n);
+
+    const walk = (node) => {
+      if (!node) return;
+      try {
+        if (node.getPluginData('volc_auto_export') === '1') {
+          const backupRaw = node.getPluginData('volc_prev_export_backup');
+          let restored = [];
+          if (backupRaw) {
+            try { restored = JSON.parse(backupRaw) || []; } catch (e) {}
+          }
+          node.exportSettings = restored;
+          node.setPluginData('volc_auto_export', '');
+          node.setPluginData('volc_prev_export_backup', '');
+          clearedCount++;
+        } else if (!hasPluginMarked && 'exportSettings' in node && Array.isArray(node.exportSettings) && node.exportSettings.length > 0) {
+          node.exportSettings = [];
+          clearedCount++;
+        }
+      } catch (e) {}
+      if ('children' in node && Array.isArray(node.children)) {
+        for (const child of node.children) {
+          walk(child);
+        }
+      }
+    };
+
+    for (const node of selection) {
+      walk(node);
+    }
+    return { clearedCount };
+  }
+};
+
+// =====================================================================
+// LAYER ORGANIZER & NATIVE BATCH RENAME ENGINE
+// =====================================================================
+const LayerOrganizerEngine = {
+  // Pure-JS natural alphanumeric comparator (QuickJS-safe, zero Intl dependency)
+  naturalCompare(aRaw, bRaw) {
+    const a = String(aRaw ?? '');
+    const b = String(bRaw ?? '');
+    if (a === b) return 0;
+    const chunksA = a.match(/(\d+|\D+)/g) || [];
+    const chunksB = b.match(/(\d+|\D+)/g) || [];
+    const len = Math.min(chunksA.length, chunksB.length);
+    for (let i = 0; i < len; i++) {
+      const ca = chunksA[i];
+      const cb = chunksB[i];
+      if (ca === cb) continue;
+      const isNumA = /^\d+$/.test(ca);
+      const isNumB = /^\d+$/.test(cb);
+      if (isNumA && isNumB) {
+        const diff = parseInt(ca, 10) - parseInt(cb, 10);
+        if (diff !== 0) return diff;
+        if (ca.length !== cb.length) return ca.length - cb.length;
+      } else {
+        const la = ca.toLowerCase();
+        const lb = cb.toLowerCase();
+        if (la < lb) return -1;
+        if (la > lb) return 1;
+      }
+    }
+    return chunksA.length - chunksB.length;
+  },
+
+  isAutoLayoutContainer(parent) {
+    return Boolean(parent && 'layoutMode' in parent && parent.layoutMode && parent.layoutMode !== 'NONE');
+  },
+
+  isAbsoluteChildInAutoLayout(parent, child) {
+    return this.isAutoLayoutContainer(parent) && Boolean(child && 'layoutPositioning' in child && child.layoutPositioning === 'ABSOLUTE');
+  },
+
+  // Compute child's visual top-to-bottom rank (0 = top of Figma Layers Panel) within its immediate parent
+  getLayersPanelRankInParent(parent, child) {
+    if (!parent || !('children' in parent) || !Array.isArray(parent.children)) return 0;
+    const idx = parent.children.indexOf(child);
+    if (idx < 0) return 0;
+    const total = parent.children.length;
+    if (this.isAutoLayoutContainer(parent)) {
+      if (this.isAbsoluteChildInAutoLayout(parent, child)) {
+        // Absolute children sit at the top of an Auto Layout frame in reverse z-order
+        return -1000000 + (total - 1 - idx);
+      }
+      // Flow children in Auto Layout display top-to-bottom as 0 -> total - 1
+      return idx;
+    }
+    // Standard containers (PAGE, SECTION, GROUP, non-Auto-Layout FRAME) display top-to-bottom as total - 1 -> 0
+    return total - 1 - idx;
+  },
+
+  getAncestorRankPath(node) {
+    const ranks = [];
+    let cur = node;
+    while (cur && cur.parent && cur.type !== 'PAGE' && cur.type !== 'DOCUMENT') {
+      ranks.push(this.getLayersPanelRankInParent(cur.parent, cur));
+      cur = cur.parent;
+    }
+    ranks.reverse();
+    return ranks;
+  },
+
+  // Sort arbitrary nodes into exact top-to-bottom Figma Layers Panel order
+  sortByLayersPanelOrder(nodes) {
+    if (!nodes || nodes.length <= 1) return nodes ? [...nodes] : [];
+    const decorated = nodes.map((node, origIdx) => ({
+      node,
+      origIdx,
+      path: this.getAncestorRankPath(node)
+    }));
+    decorated.sort((a, b) => {
+      const len = Math.min(a.path.length, b.path.length);
+      for (let i = 0; i < len; i++) {
+        if (a.path[i] !== b.path[i]) return a.path[i] - b.path[i];
+      }
+      if (a.path.length !== b.path.length) return a.path.length - b.path.length;
+      return a.origIdx - b.origIdx;
+    });
+    return decorated.map(d => d.node);
+  },
+
+  getVisualBounds(node) {
+    const bb = node.absoluteBoundingBox;
+    if (bb && typeof bb.x === 'number' && typeof bb.y === 'number') {
+      return {
+        x: bb.x,
+        y: bb.y,
+        w: Math.max(1, bb.width || node.width || 1),
+        h: Math.max(1, bb.height || node.height || 1)
+      };
+    }
+    const t = node.absoluteTransform;
+    const x = (Array.isArray(t) && t[0] && typeof t[0][2] === 'number') ? t[0][2] : (node.x || 0);
+    const y = (Array.isArray(t) && t[1] && typeof t[1][2] === 'number') ? t[1][2] : (node.y || 0);
+    return {
+      x,
+      y,
+      w: Math.max(1, node.width || 1),
+      h: Math.max(1, node.height || 1)
+    };
+  },
+
+  // Sort sibling nodes by 2D Canvas reading order (Top-to-Bottom rows, Left-to-Right columns)
+  sortGroupByCanvasReadingOrder(nodes) {
+    if (!nodes || nodes.length <= 1) return nodes ? [...nodes] : [];
+    const panelOrdered = this.sortByLayersPanelOrder(nodes);
+    const items = panelOrdered.map((node, panelIdx) => {
+      const b = this.getVisualBounds(node);
+      return {
+        node,
+        panelIdx,
+        x: b.x,
+        y: b.y,
+        w: b.w,
+        h: b.h,
+        cy: b.y + b.h / 2,
+        bottom: b.y + b.h
+      };
+    });
+
+    // Provisional sort by vertical center, then X
+    items.sort((a, b) => (a.cy - b.cy) || (a.x - b.x) || (a.panelIdx - b.panelIdx));
+
+    // Row-band clustering (handles slight Y offsets without hardcoded pixel floors that break small icons/rows)
+    const rows = [];
+    for (const it of items) {
+      let bestRow = null;
+      for (const row of rows) {
+        const avgCy = row.sumCy / row.items.length;
+        const avgH = Math.max(1, row.sumH / row.items.length);
+        const rowTop = avgCy - avgH / 2;
+        const rowBot = avgCy + avgH / 2;
+        const overlap = Math.min(rowBot, it.bottom) - Math.max(rowTop, it.y);
+        const minH = Math.min(avgH, it.h);
+        if (overlap >= minH * 0.38 || Math.abs(it.cy - avgCy) <= minH * 0.42) {
+          bestRow = row;
+          break;
+        }
+      }
+      if (bestRow) {
+        bestRow.items.push(it);
+        bestRow.sumCy += it.cy;
+        bestRow.sumH += it.h;
+      } else {
+        rows.push({ items: [it], sumCy: it.cy, sumH: it.h });
+      }
+    }
+
+    rows.sort((r1, r2) => (r1.sumCy / r1.items.length) - (r2.sumCy / r2.items.length));
+
+    const result = [];
+    for (const row of rows) {
+      row.items.sort((a, b) => {
+        if (Math.abs(a.x - b.x) > 0.5) return a.x - b.x;
+        if (Math.abs(a.y - b.y) > 0.5) return a.y - b.y;
+        const nameCmp = this.naturalCompare(a.node.name || '', b.node.name || '');
+        if (nameCmp !== 0) return nameCmp;
+        return a.panelIdx - b.panelIdx;
+      });
+      for (const it of row.items) result.push(it.node);
+    }
+    return result;
+  },
+
+  sortGroupByLayerName(nodes) {
+    if (!nodes || nodes.length <= 1) return nodes ? [...nodes] : [];
+    const panelOrdered = this.sortByLayersPanelOrder(nodes);
+    const wrapped = panelOrdered.map((node, idx) => ({ node, idx }));
+    wrapped.sort((a, b) => {
+      const cmp = this.naturalCompare(a.node.name || '', b.node.name || '');
+      return cmp !== 0 ? cmp : (a.idx - b.idx);
+    });
+    return wrapped.map(w => w.node);
+  },
+
+  canReorderParent(parent) {
+    if (!parent || typeof parent.insertChild !== 'function' || !('children' in parent)) return false;
+    let p = parent;
+    while (p) {
+      if (p.type === 'INSTANCE') return false;
+      p = p.parent;
+    }
+    return true;
+  },
+
+  // Place orderedTopToBottom ([TopOfPanel ... BottomOfPanel]) into the exact sibling slots of parent
+  applyTopToBottomOrderInParent(parent, targetNodes, orderedTopToBottom) {
+    if (!this.canReorderParent(parent) || targetNodes.length <= 1) {
+      return { changed: false, count: 0, blockedByInstance: !this.canReorderParent(parent) };
+    }
+
+    const desiredChildren = [...parent.children];
+
+    const applySubset = (subsetTargets, subsetOrdered, reverseForZStack) => {
+      if (subsetTargets.length <= 1) return;
+      const targetSet = new Set(subsetTargets);
+      const slots = [];
+      for (let i = 0; i < parent.children.length; i++) {
+        if (targetSet.has(parent.children[i])) slots.push(i);
+      }
+      if (slots.length !== subsetOrdered.length) return;
+      // If reverseForZStack is true (standard containers): highest index = top of Layers Panel
+      const forArrayIndices = reverseForZStack ? [...subsetOrdered].reverse() : subsetOrdered;
+      for (let k = 0; k < slots.length; k++) {
+        desiredChildren[slots[k]] = forArrayIndices[k];
+      }
+    };
+
+    if (this.isAutoLayoutContainer(parent)) {
+      const absTargets = targetNodes.filter(n => this.isAbsoluteChildInAutoLayout(parent, n));
+      const flowTargets = targetNodes.filter(n => !this.isAbsoluteChildInAutoLayout(parent, n));
+      const absSet = new Set(absTargets);
+      const absOrdered = orderedTopToBottom.filter(n => absSet.has(n));
+      const flowOrdered = orderedTopToBottom.filter(n => !absSet.has(n));
+      applySubset(absTargets, absOrdered, true);
+      applySubset(flowTargets, flowOrdered, false);
+    } else {
+      applySubset(targetNodes, orderedTopToBottom, true);
+    }
+
+    let anyDiff = false;
+    for (let i = 0; i < desiredChildren.length; i++) {
+      if (parent.children[i] !== desiredChildren[i]) {
+        anyDiff = true;
+        break;
+      }
+    }
+    if (!anyDiff) {
+      return { changed: false, count: targetNodes.length, blockedByInstance: false };
+    }
+
+    // Safe forward-pass insertion: desiredChildren[i] is guaranteed to sit at index j >= i < N, never out of bounds
+    for (let i = 0; i < desiredChildren.length; i++) {
+      if (parent.children[i] !== desiredChildren[i]) {
+        parent.insertChild(i, desiredChildren[i]);
+      }
+    }
+    return { changed: true, count: targetNodes.length, blockedByInstance: false };
+  },
+
+  // Sort selection (or single selected container's children) in Layers Panel
+  sortSelection(selection, { direction = 'asc', basis = 'canvas' } = {}) {
+    if (!selection || selection.length === 0) {
+      return { ok: false, reason: 'empty', sortedCount: 0 };
+    }
+
+    let targetNodes = [...selection];
+    let sortedSingleContainerName = '';
+    if (targetNodes.length === 1) {
+      const only = targetNodes[0];
+      if (only && 'children' in only && Array.isArray(only.children) && only.children.length >= 2) {
+        targetNodes = [...only.children];
+        sortedSingleContainerName = only.name || '容器';
+      } else {
+        return { ok: false, reason: 'need_multiple', sortedCount: 0 };
+      }
+    }
+
+    // Group target nodes by immediate parent
+    const byParent = new Map();
+    for (const n of targetNodes) {
+      if (!n || !n.parent) continue;
+      if (!byParent.has(n.parent)) byParent.set(n.parent, []);
+      byParent.get(n.parent).push(n);
+    }
+
+    let sortedCount = 0;
+    let changedGroups = 0;
+    let blockedByInstance = false;
+
+    for (const [parent, group] of byParent.entries()) {
+      if (group.length < 2) continue;
+      let ordered = basis === 'name'
+        ? this.sortGroupByLayerName(group)
+        : this.sortGroupByCanvasReadingOrder(group);
+      if (direction === 'desc') {
+        ordered = [...ordered].reverse();
+      }
+      const res = this.applyTopToBottomOrderInParent(parent, group, ordered);
+      if (res.blockedByInstance) {
+        blockedByInstance = true;
+      } else {
+        sortedCount += res.count;
+        if (res.changed) changedGroups++;
+      }
+    }
+
+    if (sortedCount === 0 && blockedByInstance) {
+      return { ok: false, reason: 'instance_locked', sortedCount: 0 };
+    }
+    if (sortedCount === 0) {
+      return { ok: false, reason: 'not_siblings', sortedCount: 0 };
+    }
+
+    return {
+      ok: true,
+      changed: changedGroups > 0,
+      sortedCount,
+      sortedSingleContainerName
+    };
+  },
+
+  serializeSelection(selection) {
+    if (!selection || selection.length === 0) {
+      return { layers: [], isCanvasAligned: true };
+    }
+    const panelOrdered = this.sortByLayersPanelOrder(selection);
+    let isCanvasAligned = true;
+    if (panelOrdered.length >= 2) {
+      const byParent = new Map();
+      for (const n of panelOrdered) {
+        if (!n.parent) continue;
+        if (!byParent.has(n.parent)) byParent.set(n.parent, []);
+        byParent.get(n.parent).push(n);
+      }
+      for (const [, group] of byParent.entries()) {
+        if (group.length < 2) continue;
+        const canvasOrdered = this.sortGroupByCanvasReadingOrder(group);
+        for (let i = 0; i < group.length; i++) {
+          if (group[i].id !== canvasOrdered[i].id) {
+            isCanvasAligned = false;
+            break;
+          }
+        }
+        if (!isCanvasAligned) break;
+      }
+    }
+
+    return {
+      layers: panelOrdered.map(n => ({
+        id: n.id,
+        name: n.name || '',
+        type: n.type
+      })),
+      isCanvasAligned
+    };
+  }
+};
+
+const schemeUndoStack = [];
 let accountSyncDebounceTimer = null;
 
 function getCurrentUserSafely() {
@@ -2378,32 +3161,33 @@ const Handlers = {
     const updated = await StorageEngine.saveSettings(payload);
     sendToUI({ type: 'settings/updated', requestId, payload: updated });
 
-    // Background silent auto-sync via Figma account
+    // Background silent auto-sync via Figma account (silent: true prevents UI focus theft)
     if (updated.accountSync?.enabled !== false) {
       const user = getCurrentUserSafely();
       const userId = user.id;
       if (accountSyncDebounceTimer) clearTimeout(accountSyncDebounceTimer);
       accountSyncDebounceTimer = setTimeout(async () => {
         try {
-          const res = await CloudSyncEngine.pushForUser(userId, updated);
+          const latest = await StorageEngine.getSettings();
+          const res = await CloudSyncEngine.pushForUser(userId, latest);
           if (res) {
-            if (!updated.accountSync) updated.accountSync = {};
-            updated.accountSync.lastSyncTime = res.updatedAt;
-            await StorageEngine.saveSettings({ accountSync: updated.accountSync });
+            if (!latest.accountSync) latest.accountSync = {};
+            latest.accountSync.lastSyncTime = res.updatedAt;
+            await StorageEngine.saveSettings({ accountSync: latest.accountSync });
             sendToUI({
               type: 'account/sync-status-updated',
               payload: {
                 success: true,
+                silent: true,
                 status: 'synced',
-                lastSyncTime: res.updatedAt,
-                settings: updated
+                lastSyncTime: res.updatedAt
               }
             });
           }
         } catch (e) {
           console.warn('[Background Account AutoSync Error]', e);
         }
-      }, 1000);
+      }, 1200);
     } else if (updated.cloudSync?.enabled && updated.cloudSync?.syncKey && updated.cloudSync?.autoSync) {
       setTimeout(async () => {
         try {
@@ -2466,21 +3250,38 @@ const Handlers = {
       const current = await StorageEngine.getSettings();
       const user = getCurrentUserSafely();
       const userId = user.id;
-      const res = await CloudSyncEngine.pushForUser(userId, current);
-      const accountSync = {
-        ...(current.accountSync || {}),
-        enabled: true,
-        lastSyncTime: res?.updatedAt || new Date().toISOString()
-      };
-      const updated = await StorageEngine.saveSettings({ accountSync });
-      figma.notify('✨ 云端配置已同步！');
+      const syncRes = await CloudSyncEngine.syncForUser(userId, current);
+      let updated = current;
+      let syncTimestamp = new Date().toISOString();
+
+      if (syncRes && syncRes.appliedSettings) {
+        // Cloud has newer settings -> pull & merge without destroying local baseline
+        syncTimestamp = syncRes.updatedAt || syncTimestamp;
+        updated = await StorageEngine.saveSettings({
+          ...syncRes.appliedSettings,
+          accountSync: { ...(current.accountSync || {}), enabled: true, lastSyncTime: syncTimestamp }
+        });
+        figma.notify('☁️ 已拉取并应用云端最新配置！');
+      } else {
+        // Local is up-to-date or newer -> push to cloud
+        const pushRes = await CloudSyncEngine.pushForUser(userId, current);
+        syncTimestamp = pushRes?.updatedAt || syncTimestamp;
+        const accountSync = {
+          ...(current.accountSync || {}),
+          enabled: true,
+          lastSyncTime: syncTimestamp
+        };
+        updated = await StorageEngine.saveSettings({ accountSync });
+        figma.notify('✨ 本地配置已同步至云端！');
+      }
+
       sendToUI({
         type: 'account/sync-status-updated',
         requestId,
         payload: {
           success: true,
           status: 'synced',
-          lastSyncTime: accountSync.lastSyncTime,
+          lastSyncTime: syncTimestamp,
           settings: updated,
           message: '✨ 云端配置已同步！'
         }
@@ -2702,11 +3503,17 @@ const Handlers = {
   },
   
   'toast': async (requestId, payload) => {
-    figma.notify(payload.message || payload, { error: payload.error || false });
+    const msg = typeof payload === 'string' ? payload : (payload?.message || '');
+    if (msg) figma.notify(msg, { error: !!(payload && payload.error) });
+  },
+
+  'notify': async (requestId, payload) => {
+    const msg = typeof payload === 'string' ? payload : (payload?.message || '');
+    if (msg) figma.notify(msg, { error: !!(payload && payload.error) });
   },
 
   'compression/test-api': async (requestId, payload) => {
-    const { apiKey } = payload;
+    const { apiKey } = payload || {};
     
     try {
       const res = await fetch('https://api.walkyufeng.xyz/tinify-validate', {
@@ -2719,20 +3526,18 @@ const Handlers = {
       if (res.ok && data.usable) {
         sendToUI({ type: 'compression/test-api-result', requestId, payload: { success: true, apiKey, compressionCount: data.compressionCount } });
       } else {
-        figma.notify('❌ 测试失败: ' + (data.message || 'API Key 无效或额度不足'), { error: true });
-        sendToUI({ type: 'compression/test-api-result', requestId, payload: { success: false, error: data.message || '验证失败' } });
+        sendToUI({ type: 'compression/test-api-result', requestId, payload: { success: false, error: data.message || 'API Key 无效或额度不足' } });
       }
     } catch (e) {
       console.error("Proxy validation failed:", e);
-      figma.notify('❌ 验证服务无法连接，请检查网络环境或关闭代理服务', { error: true });
-      sendToUI({ type: 'compression/test-api-result', requestId, payload: { success: false, error: '网络连接失败' } });
+      sendToUI({ type: 'compression/test-api-result', requestId, payload: { success: false, error: '验证服务无法连接，请检查网络环境' } });
     }
   },
 
   'compression/refresh-quotas': async (requestId, payload) => {
-    const { tinifyKeys = [] } = payload || {};
+    const { tinifyKeys = [], manual = false } = payload || {};
     if (!tinifyKeys || tinifyKeys.length === 0) {
-      sendToUI({ type: 'compression/refresh-quotas-result', requestId, payload: { keys: [] } });
+      sendToUI({ type: 'compression/refresh-quotas-result', requestId, payload: { keys: [], manual } });
       return;
     }
 
@@ -2759,18 +3564,24 @@ const Handlers = {
       sendToUI({
         type: 'compression/refresh-quotas-result',
         requestId,
-        payload: { keys: results.filter(Boolean) }
+        payload: { keys: results.filter(Boolean), manual }
       });
     } catch (e) {
       console.error("Failed to refresh quotas:", e);
+      sendToUI({
+        type: 'compression/refresh-quotas-result',
+        requestId,
+        payload: { keys: [], manual, error: e.message }
+      });
     }
   },
 
   'compression/start': async (requestId, payload) => {
-    const { scale = 2, format = 'PNG', tinifyKeys, zipName = 'VolcBox_Export' } = payload || {};
+    const { scale = 2, format = 'PNG', tinifyKeys, zipName = '' } = payload || {};
     const selection = figma.currentPage.selection;
     if (!selection || selection.length === 0) {
       figma.notify('请先选中图层', { error: true });
+      sendToUI({ type: 'compression/done', requestId, payload: { items: [], zipName: '', error: '请先选中需要导出的图层' } });
       return;
     }
     
@@ -3002,7 +3813,7 @@ const Handlers = {
   },
 
   'translation/apply-results': async (requestId, payload) => {
-    const { results, preserveRichText } = payload || {};
+    const { results, preserveRichText, protectText = true, isSchemeClone = false, fallbackWarning = '' } = payload || {};
     // results = [{ id, translated, richStyles }]
     if (!results || results.length === 0) {
       figma.notify('翻译结果为空');
@@ -3017,7 +3828,7 @@ const Handlers = {
     for (const item of results) {
       const node = await figma.getNodeByIdAsync(item.id);
       if (node && node.type === 'TEXT' && item.translated && item.translated !== node.characters) {
-        if (DataProtectionEngine.isProtected(node.characters)) {
+        if (protectText !== false && DataProtectionEngine.isProtected(node.characters)) {
           continue;
         }
         nodesToModify.push(node);
@@ -3025,8 +3836,8 @@ const Handlers = {
       }
     }
 
-    // 2. Record clean in-memory history before changing (Zero layer contamination)
-    if (nodesToModify.length > 0) {
+    // 2. Record clean in-memory history before changing (only for in-place text translation, NOT cloned frames)
+    if (!isSchemeClone && nodesToModify.length > 0) {
       NodeHistoryManager.recordBeforeChange(nodesToModify, 'translate');
     }
 
@@ -3079,7 +3890,9 @@ const Handlers = {
       }
     }
 
-    if (completed > 0) {
+    if (fallbackWarning) {
+      figma.notify(`⚠️ ${fallbackWarning}（已完成 ${completed} 个图层翻译）`, { timeout: 4500 });
+    } else if (completed > 0) {
       figma.notify(`⚡️ 翻译完成，已更新 ${completed} 个文本图层`);
     } else {
       figma.notify(`⚡️ 选中文本均为纯数据或已是目标语言，内容保持原样`);
@@ -3088,62 +3901,85 @@ const Handlers = {
     sendToUI({
       type: 'task/completed',
       requestId,
-      payload: { taskId: requestId, message: `翻译完成 ${completed} 个图层` },
+      payload: { taskId: requestId, scope: 'translate', message: `翻译完成 ${completed} 个图层` },
     });
     sendToUI({ type: 'selection/changed', requestId, payload: SelectionEngine.scan() });
   },
 
   'translation/frame-scheme-run': async (requestId, payload) => {
     const { scheme, preserveRichText, compactUiWidth = true, simplifyText = true } = payload || {};
+    if (!scheme || !Array.isArray(scheme.languages) || scheme.languages.length === 0) {
+      figma.notify('当前多语言方案尚未添加目标语种，请先编辑方案添加语言', { error: true });
+      sendToUI({ type: 'task/failed', requestId, payload: { scope: 'translate', error: { message: '方案未配置目标语种' } } });
+      return;
+    }
     const selection = figma.currentPage.selection;
-    const targets = selection.filter(n => n.type === 'FRAME' || n.type === 'SECTION' || n.type === 'COMPONENT' || n.type === 'GROUP' || n.type === 'TEXT');
+    const targets = selection.filter(n => n.type === 'FRAME' || n.type === 'SECTION' || n.type === 'COMPONENT' || n.type === 'INSTANCE' || n.type === 'GROUP' || n.type === 'TEXT');
 
     if (targets.length === 0) {
       figma.notify('请先选中至少一个画板、组件、编组或文本');
-      sendToUI({ type: 'task/failed', requestId, payload: { error: { message: '未选中目标' } } });
+      sendToUI({ type: 'task/failed', requestId, payload: { scope: 'translate', error: { message: '未选中目标' } } });
       return;
     }
 
+    const gap = (scheme.spacing !== undefined && scheme.spacing !== null && !isNaN(Number(scheme.spacing)))
+      ? Math.max(0, Number(scheme.spacing))
+      : 100;
+
+    // Compute union bounding box across all selected targets so multi-artboard cloning never overlaps!
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const n of targets) {
+      if (n.x < minX) minX = n.x;
+      if (n.y < minY) minY = n.y;
+      if (n.x + n.width > maxX) maxX = n.x + n.width;
+      if (n.y + n.height > maxY) maxY = n.y + n.height;
+    }
+    const strideX = (maxX - minX) + gap;
+    const strideY = (maxY - minY) + gap;
+
     const batches = [];
-    const lastPositions = new Map();
     const allClones = [];
 
-    for (const langObj of scheme.languages) {
+    for (let langIdx = 0; langIdx < scheme.languages.length; langIdx++) {
+      const langObj = scheme.languages[langIdx];
       const langCode = langObj.code;
       const langTexts = [];
+      const step = langIdx + 1;
       
       for (const node of targets) {
         const clone = node.clone();
         if (node.parent) {
-           node.parent.appendChild(clone);
+          node.parent.appendChild(clone);
         }
-        const ref = lastPositions.get(node.id) || node;
         
         if (scheme.direction === 'right') {
-          clone.x = ref.x + ref.width + (scheme.spacing || 100);
-          clone.y = ref.y;
+          clone.x = node.x + strideX * step;
+          clone.y = node.y;
         } else {
-          clone.x = ref.x;
-          clone.y = ref.y + ref.height + (scheme.spacing || 100);
+          clone.x = node.x;
+          clone.y = node.y + strideY * step;
         }
         
         // Format cloned artboard name according to scheme.namingPattern
         clone.name = formatArtboardName(scheme.namingPattern, node.name, langObj);
         clone.setPluginData('volc_locale', langObj.locale || langCode);
         clone.setPluginData('volc_lang_code', langCode);
+        clone.setPluginData('volc_orig_base_name', node.name || '');
+        clone.setPluginData('volc_last_renamed_to', clone.name);
         
-        lastPositions.set(node.id, clone);
         allClones.push(clone);
         
-        // Gather texts
+        // Gather visible unlocked texts only
         const textNodes = [];
         function walk(n) {
+          if (!n || n.visible === false || n.locked === true) return;
           if (n.type === 'TEXT') textNodes.push(n);
           if ('children' in n) n.children.forEach(walk);
         }
         walk(clone);
         
         for (const t of textNodes) {
+          if (!t.characters || !t.characters.trim()) continue;
           if (preserveRichText && RichTextHelper.isRich(t)) {
             const extracted = RichTextHelper.extract(t);
             langTexts.push({ id: t.id, text: extracted.taggedText, richStyles: extracted.styles });
@@ -3159,15 +3995,16 @@ const Handlers = {
     }
 
     if (allClones.length > 0) {
-      lastSchemeCreatedNodes = allClones;
-      lastSchemeOriginalTargets = targets;
+      schemeUndoStack.push({ clones: allClones, originals: targets });
+      if (schemeUndoStack.length > 20) schemeUndoStack.shift();
       figma.currentPage.selection = allClones;
       figma.viewport.scrollAndZoomIntoView(allClones);
     }
 
     if (batches.length === 0) {
-      figma.notify('画板中没有可翻译的文本');
-      sendToUI({ type: 'task/completed', requestId });
+      figma.notify('画板中没有可翻译的可见文本');
+      sendToUI({ type: 'task/completed', requestId, payload: { scope: 'translate' } });
+      sendToUI({ type: 'selection/changed', requestId, payload: SelectionEngine.scan() });
       return;
     }
 
@@ -3187,44 +4024,59 @@ const Handlers = {
     });
   },
 
-  'translation/scheme-undo': async (requestId) => {
-    let removedCount = 0;
-    if (lastSchemeCreatedNodes && lastSchemeCreatedNodes.length > 0) {
-      for (const node of lastSchemeCreatedNodes) {
+  'translation/scheme-cleanup-failed': async () => {
+    const latest = schemeUndoStack.pop();
+    if (latest && Array.isArray(latest.clones)) {
+      for (const node of latest.clones) {
         try {
-          if (node && !node.removed) {
-            node.remove();
-            removedCount++;
-          }
-        } catch (e) {
-          console.warn('[Scheme Undo] Failed to remove node:', e);
+          if (node && !node.removed) node.remove();
+        } catch (e) {}
+      }
+      if (Array.isArray(latest.originals)) {
+        const validOriginals = latest.originals.filter(n => n && !n.removed);
+        if (validOriginals.length > 0) {
+          figma.currentPage.selection = validOriginals;
         }
       }
-      lastSchemeCreatedNodes = [];
+    }
+    sendToUI({ type: 'selection/changed', payload: SelectionEngine.scan() });
+  },
+
+  'translation/scheme-undo': async (requestId) => {
+    let removedCount = 0;
+    while (schemeUndoStack.length > 0 && removedCount === 0) {
+      const entry = schemeUndoStack.pop();
+      if (entry && Array.isArray(entry.clones)) {
+        for (const node of entry.clones) {
+          try {
+            if (node && !node.removed) {
+              node.remove();
+              removedCount++;
+            }
+          } catch (e) {
+            console.warn('[Scheme Undo] Failed to remove node:', e);
+          }
+        }
+        if (removedCount > 0 && Array.isArray(entry.originals)) {
+          const validOriginals = entry.originals.filter(n => n && !n.removed);
+          if (validOriginals.length > 0) {
+            figma.currentPage.selection = validOriginals;
+            figma.viewport.scrollAndZoomIntoView(validOriginals);
+          }
+        }
+      }
     }
 
     if (removedCount > 0) {
       figma.notify(`↩️ 已成功撤回，移除了 ${removedCount} 个批量生成的画板`);
-      if (lastSchemeOriginalTargets && lastSchemeOriginalTargets.length > 0) {
-        const validOriginals = lastSchemeOriginalTargets.filter(n => !n.removed);
-        if (validOriginals.length > 0) {
-          figma.currentPage.selection = validOriginals;
-          figma.viewport.scrollAndZoomIntoView(validOriginals);
-        }
-      }
     } else {
-      const result = await NodeHistoryManager.undo('translate');
-      if (result.restored > 0) {
-        figma.notify(`↩️ 已成功撤回 ${result.restored} 个图层的翻译`);
-      } else {
-        figma.notify('当前没有可撤回的批量画板记录');
-      }
+      figma.notify('当前没有可撤回的批量画板记录');
     }
 
     sendToUI({
       type: 'task/completed',
       requestId,
-      payload: { taskId: requestId, message: `已撤回` },
+      payload: { taskId: requestId, scope: 'translate', message: `已撤回` },
     });
     sendToUI({ type: 'selection/changed', requestId, payload: SelectionEngine.scan() });
   },
@@ -3329,7 +4181,17 @@ const Handlers = {
       const langName = I18N_LANGUAGE_NAMES[locale] || locale;
       const flag = I18N_LANGUAGE_FLAGS[locale] || '🌐';
 
-      const previewName = formatArtboardName(pattern, artboard.name, {
+      // Preserve clean base name across repeated renames so {name}_{locale} never doubles suffixes
+      let baseOriginalName = artboard.name || '';
+      try {
+        const savedBase = artboard.getPluginData('volc_orig_base_name');
+        const lastRenamedTo = artboard.getPluginData('volc_last_renamed_to');
+        if (savedBase && lastRenamedTo && artboard.name === lastRenamedTo) {
+          baseOriginalName = savedBase;
+        }
+      } catch (e) {}
+
+      const previewName = formatArtboardName(pattern, baseOriginalName, {
         code,
         locale,
         name: langName,
@@ -3338,7 +4200,8 @@ const Handlers = {
 
       detectedList.push({
         id: artboard.id,
-        originalName: artboard.name,
+        currentName: artboard.name,
+        originalName: baseOriginalName,
         previewName,
         code,
         locale,
@@ -3372,11 +4235,6 @@ const Handlers = {
         if (typeof figma.getNodeByIdAsync === 'function') {
           node = await figma.getNodeByIdAsync(item.id);
         }
-        if (!node && typeof figma.getNodeById === 'function') {
-          try {
-            node = figma.getNodeById(item.id);
-          } catch (e) {}
-        }
         if (!node) {
           try {
             node = (figma.currentPage.selection || []).find(n => n.id === item.id);
@@ -3389,7 +4247,19 @@ const Handlers = {
         }
 
         if (node && item.newName && typeof item.newName === 'string') {
-          node.name = item.newName.trim();
+          const finalName = item.newName.trim();
+          try {
+            const savedBase = node.getPluginData('volc_orig_base_name');
+            const lastRenamedTo = node.getPluginData('volc_last_renamed_to');
+            if (!savedBase || (lastRenamedTo && node.name !== lastRenamedTo)) {
+              node.setPluginData('volc_orig_base_name', item.baseName || node.name);
+            }
+            node.setPluginData('volc_last_renamed_to', finalName);
+            if (item.locale) {
+              node.setPluginData('volc_locale', item.locale);
+            }
+          } catch (e) {}
+          node.name = finalName;
           renamedCount++;
         } else {
           console.warn(`[Artboard Rename] Node not found or invalid newName for item:`, item);
@@ -3410,7 +4280,11 @@ const Handlers = {
       requestId,
       payload: { renamedCount, total: renames.length }
     });
-    sendToUI({ type: 'selection/changed', requestId, payload: SelectionEngine.scan() });
+    sendToUI({
+      type: 'selection/changed',
+      requestId,
+      payload: { ...SelectionEngine.scan(), suppressAutoDetect: true }
+    });
   },
 
   'translation/undo': async (requestId) => {
@@ -3512,23 +4386,24 @@ const Handlers = {
 
   'fill/start': async (requestId, payload) => {
     const { lines, prefix = '', suffix = '', mode = 'sequential' } = payload || {};
-    if (!lines || lines.length === 0) {
-      figma.notify('请提供填充数据');
+    const validLines = Array.isArray(lines) ? lines.filter(l => typeof l === 'string' && l.trim().length > 0) : [];
+    if (validLines.length === 0) {
+      figma.notify('请提供有效的非空填充数据');
       sendToUI({
         type: 'task/failed',
         requestId,
-        payload: { taskId: requestId, error: { message: '填充内容为空' } },
+        payload: { taskId: requestId, scope: 'fill', error: { message: '填充内容为空' } },
       });
       return;
     }
 
     const textNodes = SelectionEngine.getTextNodes();
     if (textNodes.length === 0) {
-      figma.notify('请先选中需要填充的文本图层');
+      figma.notify('请先选中需要填充的可见文本图层');
       sendToUI({
         type: 'task/failed',
         requestId,
-        payload: { taskId: requestId, error: { message: '未选中文本图层' } },
+        payload: { taskId: requestId, scope: 'fill', error: { message: '未选中文本图层' } },
       });
       return;
     }
@@ -3549,11 +4424,11 @@ const Handlers = {
           await FontManagerService.safeLoadFont(baseFont);
         }
 
-        let raw = lines[i % lines.length];
+        let raw = validLines[i % validLines.length];
         if (mode === 'random') {
-          raw = lines[Math.floor(Math.random() * lines.length)];
+          raw = validLines[Math.floor(Math.random() * validLines.length)];
         } else if (mode === 'reverse') {
-          raw = lines[(lines.length - 1) - (i % lines.length)];
+          raw = validLines[(validLines.length - 1) - (i % validLines.length)];
         }
 
         node.characters = `${prefix}${raw}${suffix}`;
@@ -3567,40 +4442,44 @@ const Handlers = {
     sendToUI({
       type: 'task/completed',
       requestId,
-      payload: { taskId: requestId, message: `成功填充 ${count} 个图层` },
+      payload: { taskId: requestId, scope: 'fill', message: `成功填充 ${count} 个图层` },
     });
     sendToUI({ type: 'selection/changed', requestId, payload: SelectionEngine.scan() });
   },
 
   'layers/rename': async (requestId, payload) => {
     const { lines, prefix = '', suffix = '', mode = 'sequential' } = payload || {};
+    const validLines = Array.isArray(lines) ? lines.filter(l => typeof l === 'string' && l.trim().length > 0) : [];
     const selection = figma.currentPage.selection;
     if (!selection || selection.length === 0) {
       figma.notify('请先选中需要重命名的图层');
       sendToUI({
         type: 'task/failed',
         requestId,
-        payload: { taskId: requestId, error: { message: '未选中图层' } },
+        payload: { taskId: requestId, scope: 'fill', error: { message: '未选中图层' } },
       });
       return;
     }
 
+    NodeHistoryManager.recordLayerNamesBeforeChange(selection, 'fill');
+
     let count = 0;
     for (let i = 0; i < selection.length; i++) {
       const node = selection[i];
-      const raw = (lines && lines.length > 0)
-        ? (mode === 'random' ? lines[Math.floor(Math.random() * lines.length)] : lines[i % lines.length])
+      const raw = validLines.length > 0
+        ? (mode === 'random' ? validLines[Math.floor(Math.random() * validLines.length)] : validLines[i % validLines.length])
         : node.name;
       node.name = `${prefix}${raw}${suffix}`;
       count++;
     }
 
-    figma.notify(`🏷️ 成功重命名 ${count} 个图层`);
+    figma.notify(`🏷️ 成功重命名 ${count} 个图层（可点撤回恢复）`);
     sendToUI({
       type: 'task/completed',
       requestId,
-      payload: { taskId: requestId, message: `成功重命名 ${count} 个图层` },
+      payload: { taskId: requestId, scope: 'fill', message: `成功重命名 ${count} 个图层` },
     });
+    sendToUI({ type: 'selection/changed', requestId, payload: SelectionEngine.scan() });
   },
 
   // --- 4. Crop & Tools Handlers ---
@@ -3611,7 +4490,7 @@ const Handlers = {
       sendToUI({
         type: 'task/failed',
         requestId,
-        payload: { taskId: requestId, error: { message: '未选中文本图层' } },
+        payload: { taskId: requestId, scope: 'tools', error: { message: '未选中文本图层' } },
       });
       return;
     }
@@ -3629,7 +4508,7 @@ const Handlers = {
               if (!uniqueFonts.has(k)) uniqueFonts.set(k, f);
             }
           }
-          await FontManagerService.preloadAllFonts(Array.from(uniqueFonts.values()));
+          await FontManagerService.preloadFonts(Array.from(uniqueFonts.values()));
         } else {
           await FontManagerService.safeLoadFont(node.fontName);
         }
@@ -3753,8 +4632,8 @@ const Handlers = {
       }
 
       let exportedBytes = null;
+      let prevFills = null;
       try {
-        let prevFills = null;
         // Suppress any solid background fills during export so Figma exports on a true transparent canvas
         if ('fills' in node && Array.isArray(node.fills)) {
           const hasSolid = node.fills.some(f => f.type === 'SOLID');
@@ -3770,12 +4649,12 @@ const Handlers = {
           format: 'PNG',
           constraint: { type: 'SCALE', value: scale }
         });
-
-        if (prevFills !== null) {
-          node.fills = prevFills;
-        }
       } catch (e) {
         console.error('[Export Node Error]', e);
+      } finally {
+        if (prevFills !== null) {
+          try { node.fills = prevFills; } catch (e2) {}
+        }
       }
 
       // Primary bytes: rawBytes if scaleMode is FILL; otherwise exportedBytes rendering actual canvas bounds
@@ -3866,29 +4745,21 @@ const Handlers = {
           child.x -= dx;
           child.y -= dy;
         }
-      } else {
+      } else if ('fills' in node && node.type !== 'GROUP') {
         node.x += shiftX;
         node.y += shiftY;
         if ('resize' in node) {
           node.resize(newW, newH);
         }
-        if ('fills' in node && node.type !== 'GROUP') {
-          // Set ONLY the transparent image fill, removing any previous solid background
-          node.fills = [{ type: 'IMAGE', scaleMode: 'FILL', imageHash: newImage.hash }];
-        } else {
-          // Group or container without direct fills
-          const parent = node.parent || figma.currentPage;
-          const index = parent.children.indexOf(node);
-          const rect = figma.createRectangle();
-          rect.name = node.name + ' (已裁切留白)';
-          rect.x = node.x;
-          rect.y = node.y;
-          rect.resize(newW, newH);
-          rect.fills = [{ type: 'IMAGE', scaleMode: 'FILL', imageHash: newImage.hash }];
-          parent.insertChild(Math.max(0, index), rect);
-          node.remove();
-          figma.currentPage.selection = [rect];
+        // Set ONLY the transparent image fill, removing any previous solid background
+        node.fills = [{ type: 'IMAGE', scaleMode: 'FILL', imageHash: newImage.hash }];
+      } else {
+        // Protect vector/text Groups from destructive rasterization
+        figma.notify(`⚠️ 图层「${node.name}」为纯编组而非位图图层，已自动跳过保护原结构`);
+        if (batchIndex === batchTotal - 1) {
+          sendToUI({ type: 'crop/completed', requestId, payload: { trimmedCount: 0 } });
         }
+        return;
       }
 
       figma.notify(`✂️ PNG 透明边缘已精确裁切 (上:${Math.round(topTrim * scaleY)}px 下:${Math.round(bottomTrim * scaleY)}px 左:${Math.round(leftTrim * scaleX)}px 右:${Math.round(rightTrim * scaleX)}px)`);
@@ -3904,6 +4775,158 @@ const Handlers = {
     }
   },
 
+  'tools/auto-mark-export': async (requestId) => {
+    const selection = figma.currentPage.selection;
+    if (!selection || selection.length === 0) {
+      figma.notify('请先选中需要标注切图的画板或图层', { error: true });
+      sendToUI({
+        type: 'task/failed',
+        requestId,
+        payload: { taskId: requestId, scope: 'tools', error: { message: '未选中图层' } },
+      });
+      return;
+    }
+
+    try {
+      const stats = AutoMarkExportEngine.processSelection(selection);
+      if (stats.totalMarked === 0) {
+        figma.notify('⚠️ 未在当前选区中识别到需要切图的 Icon 或图片', { timeout: 3500 });
+      } else {
+        figma.notify(`✅ 标注完成！已标记 ${stats.iconCount} 个图标 (SVG) 与 ${stats.imageCount} 张图片 (PNG)`, { timeout: 4000 });
+      }
+      sendToUI({
+        type: 'tools/auto-mark-export-completed',
+        requestId,
+        payload: stats
+      });
+    } catch (err) {
+      console.error('[AutoMarkExport Error]', err);
+      figma.notify(`切图标注异常: ${err.message}`, { error: true });
+      sendToUI({
+        type: 'task/failed',
+        requestId,
+        payload: { scope: 'tools', error: { message: err.message } }
+      });
+    }
+  },
+
+  'tools/clear-export-marks': async (requestId) => {
+    const selection = figma.currentPage.selection;
+    if (!selection || selection.length === 0) {
+      figma.notify('请先选中需要清除切图标注的画板或图层', { error: true });
+      return;
+    }
+    try {
+      const res = AutoMarkExportEngine.clearSelectionExportMarks(selection);
+      if (res.clearedCount === 0) {
+        figma.notify('当前选区内没有已添加的切图标注');
+      } else {
+        figma.notify(`🧹 已清除当前选区内 ${res.clearedCount} 个图层的切图导出标记`);
+      }
+      sendToUI({
+        type: 'tools/clear-export-marks-completed',
+        requestId,
+        payload: res
+      });
+    } catch (err) {
+      console.error('[ClearExportMarks Error]', err);
+      figma.notify(`清除标注异常: ${err.message}`, { error: true });
+    }
+  },
+
+  'layers/inspect-selection': async (requestId) => {
+    const selection = figma.currentPage.selection;
+    const snapshot = LayerOrganizerEngine.serializeSelection(selection);
+    sendToUI({
+      type: 'layers/selection-inspected',
+      requestId,
+      payload: snapshot
+    });
+  },
+
+  'layers/sort': async (requestId, payload) => {
+    const { direction = 'asc', basis = 'canvas' } = payload || {};
+    const selection = figma.currentPage.selection;
+    const res = LayerOrganizerEngine.sortSelection(selection, { direction, basis });
+
+    if (!res.ok) {
+      let errMsg = '请先选中至少 2 个同级图层进行排序';
+      if (res.reason === 'empty') errMsg = '请先在画布中选中需要理清顺序的图层';
+      else if (res.reason === 'need_multiple') errMsg = '请选中至少 2 个图层（或包含多个子图层的容器）';
+      else if (res.reason === 'instance_locked') errMsg = '组件实例内部子图层受 Figma 限制无法调整顺序';
+      else if (res.reason === 'not_siblings') errMsg = '请选中同一父级下的多个图层进行排序';
+      figma.notify(`⚠️ ${errMsg}`, { error: true });
+      sendToUI({
+        type: 'layers/sorted',
+        requestId,
+        payload: { ok: false, error: errMsg, ...LayerOrganizerEngine.serializeSelection(selection) }
+      });
+      return;
+    }
+
+    const dirLabel = direction === 'desc' ? '倒序' : '正序';
+    const basisLabel = basis === 'name' ? '按名称' : '按画布位置';
+    const toastMsg = res.sortedSingleContainerName
+      ? `✓ 已将「${res.sortedSingleContainerName}」内 ${res.sortedCount} 个子图层${basisLabel}${dirLabel}理清`
+      : (res.changed
+          ? `✓ 已将 ${res.sortedCount} 个图层${basisLabel}${dirLabel}理清`
+          : `✓ 当前 ${res.sortedCount} 个图层已是${basisLabel}${dirLabel}状态`);
+    figma.notify(toastMsg);
+
+    const snapshot = LayerOrganizerEngine.serializeSelection(figma.currentPage.selection);
+    sendToUI({
+      type: 'layers/sorted',
+      requestId,
+      payload: { ok: true, changed: res.changed, sortedCount: res.sortedCount, message: toastMsg, ...snapshot }
+    });
+  },
+
+  'layers/rename': async (requestId, payload) => {
+    const { renames = [] } = payload || {};
+    if (!Array.isArray(renames) || renames.length === 0) {
+      sendToUI({
+        type: 'layers/renamed',
+        requestId,
+        payload: { ok: false, renamedCount: 0, ...LayerOrganizerEngine.serializeSelection(figma.currentPage.selection) }
+      });
+      return;
+    }
+
+    // Pre-fetch all target nodes via async API first so the subsequent name mutations commit in one atomic Undo step
+    const resolved = await Promise.all(
+      renames.map(async (item) => {
+        if (!item || !item.id || typeof item.newName !== 'string') return null;
+        const node = await figma.getNodeByIdAsync(item.id);
+        return (node && !node.removed) ? { node, newName: item.newName } : null;
+      })
+    );
+
+    let renamedCount = 0;
+    for (const entry of resolved) {
+      if (!entry) continue;
+      if (entry.node.name !== entry.newName) {
+        entry.node.name = entry.newName;
+        renamedCount++;
+      }
+    }
+
+    if (renamedCount > 0) {
+      figma.notify(`✓ 已重命名 ${renamedCount} 个图层`);
+    }
+
+    const summary = SelectionEngine.scan();
+    sendToUI({ type: 'selection/changed', payload: { ...summary, suppressAutoDetect: true } });
+    sendToUI({
+      type: 'layers/renamed',
+      requestId,
+      payload: {
+        ok: true,
+        renamedCount,
+        ...LayerOrganizerEngine.serializeSelection(figma.currentPage.selection)
+      }
+    });
+  },
+
   'artboards/create-canvas-composite': async (requestId, payload) => {
     const { withTitles = true } = payload || {};
     const selection = figma.currentPage.selection;
@@ -3912,16 +4935,22 @@ const Handlers = {
       sendToUI({
         type: 'task/failed',
         requestId,
-        payload: { taskId: requestId, error: { message: '未选中图层' } },
+        payload: { taskId: requestId, scope: 'tools', error: { message: '未选中图层' } },
       });
       return;
     }
 
+    let loadedTitleFont = { family: "Inter", style: "Regular" };
+    try {
+      await figma.loadFontAsync({ family: "Inter", style: "Regular" });
+    } catch (e0) {}
     try {
       await figma.loadFontAsync({ family: "Inter", style: "Bold" });
+      loadedTitleFont = { family: "Inter", style: "Bold" };
     } catch (e) {
       try {
         await figma.loadFontAsync({ family: "Roboto", style: "Bold" });
+        loadedTitleFont = { family: "Roboto", style: "Bold" };
       } catch (err) {}
     }
 
@@ -3970,7 +4999,7 @@ const Handlers = {
 
             const titleText = figma.createText();
             try {
-              titleText.fontName = { family: "Inter", style: "Bold" };
+              titleText.fontName = loadedTitleFont;
             } catch(e){}
             titleText.fontSize = 20;
             titleText.characters = node.name;
@@ -3996,11 +5025,12 @@ const Handlers = {
       sendToUI({
         type: 'task/completed',
         requestId,
-        payload: { taskId: requestId, message: '拼图画板生成成功' }
+        payload: { taskId: requestId, scope: 'tools', message: '拼图画板生成成功' }
       });
     } catch (err) {
       console.error('[Create Canvas Composite Error]', err);
       figma.notify('生成拼图画板失败: ' + err.message, { error: true });
+      sendToUI({ type: 'task/failed', requestId, payload: { scope: 'tools', error: { message: err.message } } });
     }
   },
 
@@ -4139,13 +5169,17 @@ const Handlers = {
     } catch (err) {
       console.error('[Export Selected Artboards Error]', err);
       figma.notify('批量导出失败: ' + err.message, { error: true });
+      sendToUI({ type: 'task/failed', requestId, payload: { scope: 'tools', error: { message: err.message } } });
     }
   },
 
   'color/preview': async (requestId, payload) => {
-    const { hue = 0, saturation = 0, lightness = 0, scope = 'all', protectNeutrals = true, version = 0 } = payload || {};
-    if (version > 0 && version < currentColorVersion) {
-      return; // Stale preview packet, ignore
+    const { hue = 0, saturation = 0, lightness = 0, scope = 'all', protectNeutrals = true, selectionEpoch } = payload || {};
+    if (selectionEpoch !== undefined && selectionEpoch !== currentColorVersion) {
+      return; // Stale preview packet from previous selection, ignore!
+    }
+    if (hue === 0 && saturation === 0 && lightness === 0 && OriginalColorState.size === 0) {
+      return;
     }
     const targetNodes = getCachedColorNodes();
     
@@ -4156,6 +5190,7 @@ const Handlers = {
       let original = OriginalColorState.get(node.id);
       if (!original) {
         original = {
+          node,
           fills: ('fills' in node && Array.isArray(node.fills)) ? clonePaints(node.fills) : [],
           strokes: ('strokes' in node && Array.isArray(node.strokes)) ? clonePaints(node.strokes) : []
         };
@@ -4184,11 +5219,15 @@ const Handlers = {
     }
   },
 
+  'color/discard-preview': async () => {
+    currentColorVersion++;
+    revertActiveColorPreview();
+  },
+
   'color/reset': async (requestId) => {
     currentColorVersion++;
     revertActiveColorPreview();
     figma.notify('🔄 调色已重置');
-    sendToUI({ type: 'task/completed', requestId, payload: { taskId: requestId, message: '已重置' } });
   },
 
   'color/apply': async (requestId, payload) => {
@@ -4224,7 +5263,7 @@ const Handlers = {
     OriginalColorState.clear();
     cachedColorNodes = null;
     figma.notify('🎨 调色已应用');
-    sendToUI({ type: 'task/completed', requestId, payload: { taskId: requestId, message: '调色完成' } });
+    sendToUI({ type: 'selection/changed', requestId, payload: SelectionEngine.scan() });
   },
 
   'color/replace-exact': async (requestId, payload) => {
@@ -4338,6 +5377,7 @@ const Handlers = {
     const { items, cols = 5, xGap = 24, yGap = 24 } = payload || {};
     if (!Array.isArray(items) || items.length === 0) {
       figma.notify('没有可导入的图片数据', { error: true });
+      sendToUI({ type: 'task/failed', requestId, payload: { scope: 'import', error: { message: '没有可导入的图片数据' } } });
       return;
     }
 
@@ -4375,31 +5415,53 @@ const Handlers = {
     let currentRowFrame = null;
     let rowCount = 0;
     let successCount = 0;
-    const createdRects = [];
+    const createdNodes = [];
 
     for (let i = 0; i < items.length; i++) {
       const item = items[i];
       try {
-        const uint8Data = new Uint8Array(item.bytes);
-        const image = figma.createImage(uint8Data);
-        const rect = figma.createRectangle();
-        rect.name = item.layerName || item.name || `Image_${i + 1}`;
+        let createdNode = null;
         const w = Math.max(1, Math.round(item.width || 100));
         const h = Math.max(1, Math.round(item.height || 100));
-        rect.resize(w, h);
-        rect.fills = [{
-          type: 'IMAGE',
-          imageHash: image.hash,
-          scaleMode: 'FILL'
-        }];
-        // 初始透明度设为 0，每个图片节点入场前保持隐形，等待逐个 0~100% 渐变淡入
-        rect.opacity = 0;
-        createdRects.push(rect);
+        const targetName = item.layerName || item.name || `Image_${i + 1}`;
+
+        // 优先为 SVG 生成原生可编辑矢量图层
+        if (item.isSvg && typeof item.svgText === 'string' && item.svgText.trim()) {
+          try {
+            const svgNode = figma.createNodeFromSvg(item.svgText);
+            svgNode.name = targetName;
+            if (item.width && item.height && typeof svgNode.resize === 'function') {
+              svgNode.resize(w, h);
+            }
+            createdNode = svgNode;
+          } catch (svgErr) {
+            console.warn('[Batch Import] createNodeFromSvg fallback to PNG:', svgErr);
+          }
+        }
+
+        if (!createdNode && item.bytes) {
+          const uint8Data = new Uint8Array(item.bytes);
+          const image = figma.createImage(uint8Data);
+          const rect = figma.createRectangle();
+          rect.name = targetName;
+          rect.resize(w, h);
+          rect.fills = [{
+            type: 'IMAGE',
+            imageHash: image.hash,
+            scaleMode: 'FILL'
+          }];
+          createdNode = rect;
+        }
+
+        if (!createdNode) continue;
+
+        createdNode.opacity = 0;
+        createdNodes.push(createdNode);
 
         if (isSingleRow) {
-          container.appendChild(rect);
+          container.appendChild(createdNode);
         } else {
-          if (i % numCols === 0) {
+          if (successCount % numCols === 0) {
             rowCount++;
             currentRowFrame = figma.createFrame();
             currentRowFrame.name = `第 ${rowCount} 行`;
@@ -4411,7 +5473,7 @@ const Handlers = {
             currentRowFrame.counterAxisSizingMode = 'AUTO';
             container.appendChild(currentRowFrame);
           }
-          currentRowFrame.appendChild(rect);
+          currentRowFrame.appendChild(createdNode);
         }
         successCount++;
       } catch (err) {
@@ -4419,9 +5481,10 @@ const Handlers = {
       }
     }
 
-    if (successCount === 0 || createdRects.length === 0) {
+    if (successCount === 0 || createdNodes.length === 0) {
       container.remove();
-      figma.notify('图片节点生成失败', { error: true });
+      figma.notify('图片节点生成失败，请检查图片格式或尺寸', { error: true });
+      sendToUI({ type: 'task/failed', requestId, payload: { scope: 'import', error: { message: '图片节点生成失败' } } });
       return;
     }
 
@@ -4429,14 +5492,12 @@ const Handlers = {
     figma.viewport.scrollAndZoomIntoView([container]);
     const fitZoom = figma.viewport.zoom;
 
-    // 缩放到舒适全景比例（缩放至 78%，上限不超过 1.0），确保四周有充裕视野空间
     const comfortableZoom = Math.min(fitZoom * 0.78, 1.0);
     figma.viewport.zoom = comfortableZoom;
 
-    // 2. 避免被 420px 宽度的插件面板遮挡：向右平移至清晰的可见区域
     const containerCenterX = container.x + container.width / 2;
     const containerCenterY = container.y + container.height / 2;
-    const offsetScreenPx = 220; // 对应 420px 插件面板的一半及安全边距
+    const offsetScreenPx = 220;
     figma.viewport.center = {
       x: containerCenterX - (offsetScreenPx / comfortableZoom),
       y: containerCenterY
@@ -4444,33 +5505,30 @@ const Handlers = {
 
     figma.currentPage.selection = [container];
 
-    // 3. 一个一个地透明度从 0~100% 逐个渐变显示
     const sleep = ms => new Promise(r => setTimeout(r, ms));
-    const totalRects = createdRects.length;
+    const totalRects = createdNodes.length;
 
-    // 根据图片总数量动态匹配最优帧率与节奏，既有清晰的“逐个渐变”仪式感，又保持流畅敏捷
     let fadeSteps = 4;
     let stepDelay = 18;
     if (totalRects <= 6) {
       fadeSteps = 5;
-      stepDelay = 20; // 100ms / 张
+      stepDelay = 20;
     } else if (totalRects <= 15) {
       fadeSteps = 4;
-      stepDelay = 16; // 64ms / 张
+      stepDelay = 16;
     } else if (totalRects <= 30) {
       fadeSteps = 3;
-      stepDelay = 14; // 42ms / 张
+      stepDelay = 14;
     } else if (totalRects <= 60) {
       fadeSteps = 3;
-      stepDelay = 10; // 30ms / 张
+      stepDelay = 10;
     } else {
       fadeSteps = 2;
-      stepDelay = 8;  // 16ms / 张
+      stepDelay = 8;
     }
 
     for (let i = 0; i < totalRects; i++) {
-      const rect = createdRects[i];
-      // 向 UI 发送当前单张载入进度
+      const rect = createdNodes[i];
       sendToUI({
         type: 'images/import-progress',
         payload: {
@@ -4481,7 +5539,6 @@ const Handlers = {
         }
       });
 
-      // 单张节点自身 0 -> 100% 透明度平滑渐变
       for (let step = 1; step <= fadeSteps; step++) {
         rect.opacity = step / fadeSteps;
         await sleep(stepDelay);
@@ -4489,11 +5546,11 @@ const Handlers = {
       rect.opacity = 1;
     }
 
-    figma.notify(`✨ 成功导入并排列 ${successCount} 张图片`);
+    figma.notify(`✨ 成功导入并排列 ${successCount} 个图像/矢量元素`);
     sendToUI({
       type: 'task/completed',
       requestId,
-      payload: { taskId: requestId, message: `已成功导入并排版 ${successCount} 张图片` }
+      payload: { taskId: requestId, scope: 'import', message: `已成功导入并排版 ${successCount} 张图片` }
     });
   },
 };

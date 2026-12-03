@@ -213,7 +213,7 @@
           </div>
           <h3 class="feature-title">🛠️ 设计快捷小工具</h3>
           <p class="feature-description">
-            支持画布多画板生成带标题的高清拼图、文本行高批量 Auto 与固定像素互转、自动裁切 PNG 图片四周透明留白。
+            支持图层面板一键正倒序理清与原生规则批量重命名、智能识别图标与图片打上切图标记、多画板生成高清拼图、行高互转与裁切透明留白。
           </p>
         </div>
 
@@ -271,11 +271,29 @@
     <div class="container">
       <div class="section-header">
         <span class="section-tag">Version Updates</span>
-        <h2 class="section-title">📢 最近更新 · v1.1.5 版本动态</h2>
-        <p class="section-desc">解决翻译回中文等语言时机器翻译吞掉数字前后空格、以及画板批量重命名只能死板套用几个固定格式的痛点：新增数字与数据空格跨语言无损保护，画板重命名升级为 AI 格式自适应与任意意图分析。</p>
+        <h2 class="section-title">📢 最近更新 · v1.1.6 版本动态</h2>
+        <p class="section-desc">直击 Figma 图层面板顺序错乱导致快捷编号全乱、智能切图标注误标状态栏与多倍率冗余、以及设置面板信息繁杂三大高频痛点：新增图层一键正倒序理清与原生命名规则，重构高精度单行切图标注，全面打磨全局交互闭环。</p>
       </div>
 
       <div class="changelog-grid">
+        <div class="changelog-card">
+          <div class="changelog-badge badge-feature">🗂️ 图层理序与原生命名</div>
+          <h3 class="changelog-title">一键正倒序理清图层 + Figma 原生序号规则</h3>
+          <p class="changelog-desc">解决 Figma 复制画板后左侧图层面板变成 04、03、02、01 倒装乱序、一按快捷键编号就彻底错位的痛点。收益：自动区分普通容器 Z 轴逆栈与 Auto Layout 正向流，按画布视觉网格（从上到下、从左到右）或自然名称一键正序/倒序理清图层；内置 Match、Rename to、$&amp;、Number ↑↓、起始编号与实时预览，一次 ⌘+Z 整体撤回。</p>
+        </div>
+
+        <div class="changelog-card">
+          <div class="changelog-badge badge-feature">✂️ 智能标注切图重构</div>
+          <h3 class="changelog-title">多层图标容器识别 + 单条纯净导出标记</h3>
+          <p class="changelog-desc">解决组合图标被拆碎漏标、iOS 状态栏/Home 条误标以及多余 1x/2x/3x 倍率干扰的痛点。收益：三维互锁精准锁定最外层图标容器（单条 SVG）与位图节点（单条 1x PNG），内置系统状态栏黑名单过滤，新增无损「清除」标记能力。</p>
+        </div>
+
+        <div class="changelog-card">
+          <div class="changelog-badge badge-opt">⚙️ 极简设置与全链路闭环</div>
+          <h3 class="changelog-title">按需折叠翻译通道 + 导入/调色/撤销体验升级</h3>
+          <p class="changelog-desc">解决设置面板多卡片堆叠杂乱、SVG 导入变位图及跨页签状态残留的痛点。收益：选「官方免费极速」自动收起多余表单，多服务商 Key 独立记忆并在后台供 AI 工具自动调用；补齐 SVG 原生矢量导入、WebP/超大图兼容与独立撤销栈。</p>
+        </div>
+
         <div class="changelog-card">
           <div class="changelog-badge badge-feature">🛡️ 数字空格跨语言保护</div>
           <h3 class="changelog-title">数字与数据前后空格完整保护</h3>

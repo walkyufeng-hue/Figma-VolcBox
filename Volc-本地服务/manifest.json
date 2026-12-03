@@ -15,6 +15,6 @@
     "allowedDomains": [
       "*"
     ],
-    "reasoning": "VolcBox requires network access for TinyPNG image compression, cloud sync of designer presets, and dictionary localization services."
+    "reasoning": "VolcBox requires network access for TinyPNG image compression, cloud sync of designer presets, optional custom AI LLM providers, and dictionary localization services."
   }
 }
